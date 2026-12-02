@@ -32,6 +32,15 @@ export function getsPadTool(request: { labels: Readonly<Record<string, string>>;
   return request.title?.trimStart().startsWith("[Handoff]") ?? false;
 }
 
+/**
+ * The permission request name of the pad tool, which differs per harness:
+ * Claude Code says `mcp__paseo__pad`, the Antigravity CLI collapses the
+ * double underscores to `mcp_paseo_pad`, and others say `paseo.pad`.
+ */
+export function isPadToolName(name: string): boolean {
+  return /^(?:mcp__paseo__|mcp_paseo_|paseo\.)pad$/.test(name);
+}
+
 export const padTool = defineAgentTool({
   name: "pad",
   title: "Update pad",
