@@ -1,0 +1,73 @@
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { nextReminderAt, padStaleReminder } from "../shared/pad";
+import { claimReminder, listPads } from "./pad-store";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+
+const CHECK_MS = 60_000;
+
+/**
+ * Sends the agent a note about its pad. `steer` joins a running turn instead of
+ * interrupting it, as pad buttons do. Delivery is best effort: the user's
+ * action already happened, so a failed note is logged, not raised.
+ */
+export function notifyAgent(paseo: PaseoApi, agentId: string, text: string): Promise<void> {
+  return paseo.agents
+    .ref(agentId)
+    .send(text, { activeTurnBehavior: "steer" })
+    .catch((error: unknown) => console.error(`pad: could not notify agent ${agentId}`, error));
+}
+
+/**
+ * Reminds an agent once when its pad has gone an hour without a write; the
+ * next reminder waits for the agent's next write or the snooze it asked for.
+ * Archived and deleted agents are skipped, but still claimed, so each costs
+ * one lookup per quiet stretch.
+ *
+ * Paseo hands a plugin its daemon API only inside a hook or handler call.
+ * The plugin process creates that API once and passes the same object to
+ * every call, so the timer keeps the first one it is given and waits until then.
+ */
+export function startStaleReminders(): { attach(paseo: PaseoApi): void; stop(): void } {
+  let paseo: PaseoApi | null = null;
+  let running = false;
+
+  const check = async (api: PaseoApi) => {
+    const now = Date.now();
+    for (const candidate of await listPads()) {
+      const due = nextReminderAt(candidate);
+      if (due === null || due > now) continue;
+      const pad = await claimReminder(candidate.agentId, now);
+      if (!pad) continue;
+      const found = await api.agents
+        .ref(pad.agentId)
+        .refresh()
+        .catch(() => null);
+      if (!found || found.agent.archivedAt) continue;
+      await notifyAgent(api, pad.agentId, padStaleReminder(pad, now));
+    }
+  };
+
+  const tick = () => {
+    if (!paseo || running) return;
+    running = true;
+    check(paseo)
+      .catch((error: unknown) => console.error("pad: stale-pad check failed", error))
+      .finally(() => {
+        running = false;
+      });
+  };
+  const timer = setInterval(tick, CHECK_MS);
+
+  return {
+    attach(api) {
+      if (paseo) return;
+      paseo = api;
+      tick();
+    },
+    stop() {
+      clearInterval(timer);
+      paseo = null;
+    },
+  };
+}

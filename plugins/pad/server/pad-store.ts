@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { type Pad, type PadBinding, type PadSection, padSchema, sectionId } from "../shared/pad";
+import { nextReminderAt, type Pad, type PadBinding, type PadSection, padSchema, sectionId } from "../shared/pad";
 import { recordBinding, recordRemoval, padRoot as root } from "./pad-events";
 
 const agentIdPattern = /^[A-Za-z0-9_-]+$/;
@@ -76,6 +76,11 @@ export function putSection(agentId: string, workspaceId: string | null, name: st
     }
     pad.workspaceId = workspaceId ?? pad.workspaceId;
     pad.updatedAt = now;
+    // A dismissal lasts until the agent's next write; a snooze keeps its time.
+    if (pad.reminder?.dismissed) {
+      const { dismissed: _, ...rest } = pad.reminder;
+      pad.reminder = Object.keys(rest).length > 0 ? rest : undefined;
+    }
     if (pad.sections.length === 0) {
       await rm(fileOf(agentId), { force: true });
     } else {
@@ -109,33 +114,64 @@ export function overrideBinding(agentId: string, id: string, binding: PadBinding
 }
 
 /**
- * Deletes one section by id, for the user's per-section clear. By id, not name,
- * so a press on a stale card cannot delete a section the agent recreated since.
+ * Deletes one section by id, for the user's per-section clear, and returns it.
+ * By id, not name, so a press on a stale card cannot delete a section the
+ * agent recreated since.
  */
-export function removeSection(agentId: string, id: string): Promise<boolean> {
+export function removeSection(agentId: string, id: string): Promise<PadSection | null> {
   return serialized(agentId, async () => {
     const pad = await readPad(agentId);
     const index = pad?.sections.findIndex((section) => sectionId(section) === id) ?? -1;
     const previous = pad?.sections[index];
-    if (!pad || !previous) return false;
+    if (!pad || !previous) return null;
     const now = new Date().toISOString();
     pad.sections.splice(index, 1);
     pad.updatedAt = now;
     if (pad.sections.length === 0) await rm(fileOf(agentId), { force: true });
     else await writePad(pad);
     recordRemoval(pad, previous, now);
-    return true;
+    return previous;
   });
 }
 
-export function clearPad(agentId: string): Promise<boolean> {
+/** Deletes the whole pad and returns what it held. */
+export function clearPad(agentId: string): Promise<Pad | null> {
   return serialized(agentId, async () => {
     const pad = await readPad(agentId);
-    if (!pad) return false;
+    if (!pad) return null;
     await rm(fileOf(agentId), { force: true });
     const now = new Date().toISOString();
     for (const section of pad.sections) recordRemoval(pad, section, now);
-    return true;
+    return pad;
+  });
+}
+
+/**
+ * The agent's say over reminders: one after `minutes`, or none until its next
+ * write. Either replaces a reminder already sent. Null without a pad.
+ */
+export function snoozeReminder(agentId: string, snooze: number | "dismiss", now: number = Date.now()): Promise<Pad | null> {
+  return serialized(agentId, async () => {
+    const pad = await readPad(agentId);
+    if (!pad) return null;
+    pad.reminder = snooze === "dismiss" ? { dismissed: true } : { snoozedUntil: new Date(now + snooze * 60_000).toISOString() };
+    await writePad(pad);
+    return pad;
+  });
+}
+
+/**
+ * Marks a reminder as sent when one is due, so two checks cannot both send it.
+ * Returns the pad to remind about, or null when none is due.
+ */
+export function claimReminder(agentId: string, now: number = Date.now()): Promise<Pad | null> {
+  return serialized(agentId, async () => {
+    const pad = await readPad(agentId);
+    const due = pad ? nextReminderAt(pad) : null;
+    if (!pad || due === null || due > now) return null;
+    pad.reminder = { remindedAt: new Date(now).toISOString() };
+    await writePad(pad);
+    return pad;
   });
 }
 

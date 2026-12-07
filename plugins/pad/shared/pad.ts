@@ -27,13 +27,50 @@ export function sectionId(section: PadSection): string {
   return section.id ?? `name:${section.name}`;
 }
 
+/**
+ * The stale-pad reminder. `remindedAt` is the last reminder sent, which holds
+ * off the next one until the agent writes again. The agent sets `snoozedUntil`
+ * or `dismissed` through the pad tool; its next write lifts `dismissed`.
+ */
+export const padReminderSchema = z.object({
+  remindedAt: z.string().optional(),
+  snoozedUntil: z.string().optional(),
+  dismissed: z.literal(true).optional(),
+});
+export type PadReminder = z.infer<typeof padReminderSchema>;
+
 export const padSchema = z.object({
   agentId: z.string(),
   workspaceId: z.string().nullable(),
   sections: z.array(padSectionSchema),
   updatedAt: z.string(),
+  reminder: padReminderSchema.optional(),
 });
 export type Pad = z.infer<typeof padSchema>;
+
+/** How long a pad goes without an agent write before the agent is reminded. */
+export const STALE_AFTER_MS = 60 * 60_000;
+/** Longest snooze the agent may ask for: a week. */
+export const SNOOZE_MAX_MINUTES = 7 * 24 * 60;
+
+/** The agent's last write; section times move only when the agent writes them. */
+export function lastAgentWrite(pad: Pad): number {
+  return Math.max(0, ...pad.sections.map((section) => Date.parse(section.updatedAt)));
+}
+
+/**
+ * When the next reminder may go out, or null when none will: the agent
+ * dismissed them, or was already reminded since its last write. One quiet
+ * stretch gets one reminder, so a pad nobody tends is not nagged forever.
+ */
+export function nextReminderAt(pad: Pad): number | null {
+  const reminder = pad.reminder ?? {};
+  const lastWrite = lastAgentWrite(pad);
+  if (reminder.dismissed) return null;
+  if (reminder.remindedAt && Date.parse(reminder.remindedAt) >= lastWrite) return null;
+  const snoozed = reminder.snoozedUntil ? Date.parse(reminder.snoozedUntil) : 0;
+  return Math.max(lastWrite + STALE_AFTER_MS, snoozed);
+}
 
 /** Every pad whose owner runs in this workspace, oldest owner first. */
 export const padsInWorkspaceRpc = defineRpc({
@@ -123,6 +160,30 @@ export const padEventSchema = eventDetails.and(z.object({ v: z.literal(1), id: z
 /** What a pad button sends, so the agent knows the click came from its pad. */
 export function padReply(section: string, text: string): string {
   return `[pad: ${section}] ${text}`;
+}
+
+/** What the section's refresh button sends. */
+export function padRefreshRequest(section: string): string {
+  return padReply(section, "Refresh this section: check where this work stands now and rewrite the section with the pad tool.");
+}
+
+/** What the agent hears when the user deletes one of its sections. */
+export function padRemovedNotice(section: string): string {
+  return padReply(section, "The user removed this section from your pad. Write it again only when it has something new they need.");
+}
+
+/** What the agent hears when the user clears its whole pad. */
+export const padClearedNotice = "[pad] The user cleared your pad. Write a section again only when it has something new they need.";
+
+/** What the agent hears when its pad has gone an hour without a write. */
+export function padStaleReminder(pad: Pad, now: number = Date.now()): string {
+  const since = new Date(lastAgentWrite(pad)).toISOString();
+  const sections = pad.sections.map((section) => `${section.name} (${age(section.updatedAt, now)})`).join(", ");
+  return [
+    `[pad] Your pad has not changed in ${age(since, now)}: ${sections}.`,
+    "Rewrite the sections that are out of date.",
+    "This is the only reminder until your next write. If the pad is still current, there is nothing to do; to be reminded again later, call the pad tool with `snooze: <minutes>`.",
+  ].join(" ");
 }
 
 /** "3m ago" style age; the pill and the panel header share it. */

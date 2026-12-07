@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { loadAgentAudio, loadAgentFile, loadAgentImage, sketchFontDataUrl } from "./server/data-source";
 import { publishPadEvent, startPadEventStream } from "./server/pad-events";
+import { notifyAgent, startStaleReminders } from "./server/pad-reminder";
 import { clearPad, listPads, overrideBinding, readPadSnapshot, removeSection } from "./server/pad-store";
 import { getsPadTool, isPadToolName, padTool } from "./server/pad-tool";
 import {
@@ -17,7 +18,7 @@ import { createWebLookups } from "./server/web/lookups";
 // Everything below ../shared/rpc is genui's, copied in at build time from the
 // same pin, so pad sections render and load files exactly as chat blocks do.
 import { checkSpec } from "./shared/fallback";
-import { padBindRpc, padClearRpc, padInteractionRpc, padListRpc, padRemoveSectionRpc, padsInWorkspaceRpc } from "./shared/pad";
+import { padBindRpc, padClearedNotice, padClearRpc, padInteractionRpc, padListRpc, padRemovedNotice, padRemoveSectionRpc, padsInWorkspaceRpc } from "./shared/pad";
 import {
   checkUiRpc,
   loadAudioRpc,
@@ -39,6 +40,7 @@ import {
 
 export default function contribute(server: PluginServerContext) {
   const stopEvents = startPadEventStream(readPadSnapshot);
+  const reminders = startStaleReminders();
   // genui's default; its settings screen belongs to genui, not to the pad.
   const web = createWebLookups(
     async () => true,
@@ -49,7 +51,8 @@ export default function contribute(server: PluginServerContext) {
     return found.ok ? found.image : null;
   };
 
-  server.before("agent.session_open", ({ request }) => {
+  server.before("agent.session_open", ({ request }, { paseo }) => {
+    reminders.attach(paseo);
     if (!getsPadTool(request)) return;
     return { ...request, tools: [...request.tools, padTool] };
   });
@@ -60,19 +63,34 @@ export default function contribute(server: PluginServerContext) {
     await paseo.agents.ref(agent.id).respondToPermission({ requestId: request.id, response: { behavior: "allow" } });
   });
 
-  server.handle(padsInWorkspaceRpc, async ({ workspaceId }) => ({
-    pads: (await listPads()).filter((pad) => pad.workspaceId === workspaceId).sort((a, b) => a.agentId.localeCompare(b.agentId)),
-  }));
-  server.handle(padListRpc, async () => ({
-    pads: (await listPads()).map((pad) => ({
-      agentId: pad.agentId,
-      workspaceId: pad.workspaceId,
-      sections: pad.sections.length,
-      updatedAt: pad.updatedAt,
-    })),
-  }));
-  server.handle(padClearRpc, async ({ agentId }) => ({ cleared: await clearPad(agentId) }));
-  server.handle(padRemoveSectionRpc, async ({ agentId, sectionId }) => ({ removed: await removeSection(agentId, sectionId) }));
+  // Open clients poll these, so they also hand the reminder timer its API.
+  server.handle(padsInWorkspaceRpc, async ({ workspaceId }, { paseo }) => {
+    reminders.attach(paseo);
+    return { pads: (await listPads()).filter((pad) => pad.workspaceId === workspaceId).sort((a, b) => a.agentId.localeCompare(b.agentId)) };
+  });
+  server.handle(padListRpc, async (_input, { paseo }) => {
+    reminders.attach(paseo);
+    return {
+      pads: (await listPads()).map((pad) => ({
+        agentId: pad.agentId,
+        workspaceId: pad.workspaceId,
+        sections: pad.sections.length,
+        updatedAt: pad.updatedAt,
+      })),
+    };
+  });
+  // The agent hears about a deletion only once it happened, and without waiting
+  // for delivery: the user's click already did what it asked.
+  server.handle(padClearRpc, async ({ agentId }, { paseo }) => {
+    const cleared = await clearPad(agentId);
+    if (cleared) void notifyAgent(paseo, agentId, padClearedNotice);
+    return { cleared: cleared !== null };
+  });
+  server.handle(padRemoveSectionRpc, async ({ agentId, sectionId }, { paseo }) => {
+    const removed = await removeSection(agentId, sectionId);
+    if (removed) void notifyAgent(paseo, agentId, padRemovedNotice(removed.name));
+    return { removed: removed !== null };
+  });
   server.handle(padBindRpc, async ({ agentId, sectionId, binding }) => ({ section: await overrideBinding(agentId, sectionId, binding) }));
   server.handle(padInteractionRpc, (interaction) => {
     publishPadEvent(interaction);
@@ -97,5 +115,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(projectEnvironmentsRpc, ({ agentId }, { paseo }) => readProjectEnvironments(paseo, agentId, false));
   server.handle(projectEnvironmentRpc, ({ agentId, environmentId }, { paseo }) => readProjectEnvironment(paseo, agentId, environmentId));
 
-  return stopEvents;
+  return async () => {
+    reminders.stop();
+    await stopEvents();
+  };
 }

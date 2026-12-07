@@ -4,7 +4,7 @@ import { useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type RefObject, useCallback, useMemo, useRef } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import { age, type Pad, type PadSection, padClearRpc, padInteractionRpc, padRemoveSectionRpc, padReply, padsInWorkspaceRpc, sectionId } from "../shared/pad";
+import { age, type Pad, type PadSection, padClearRpc, padInteractionRpc, padRefreshRequest, padRemoveSectionRpc, padReply, padsInWorkspaceRpc, sectionId } from "../shared/pad";
 // genui's renderer, copied in at build time from the same pin.
 import { SpecBlockView } from "./live-ui";
 import { BindingChip } from "./pad-binding";
@@ -82,6 +82,15 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
     },
     [paseo, toast, agentId, section.name],
   );
+  const requestRefresh = useCallback(() => {
+    paseo.agents
+      .ref(agentId)
+      .send(padRefreshRequest(section.name), { activeTurnBehavior: "steer" })
+      .then(
+        () => toast.show("Asked the agent to refresh this section", { variant: "success" }),
+        (error: unknown) => toast.error(`Not sent: ${error instanceof Error ? error.message : String(error)}`),
+      );
+  }, [paseo, toast, agentId, section.name]);
   // A rewrite starts fresh: old input state and a recorded answer belong to the
   // old card. LiveUi reads both in useState initializers, so the key remounts it.
   const stateKey = `paseo.pad:${agentId}:${section.name}:${section.updatedAt}`;
@@ -92,6 +101,9 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
           {section.name} · {age(section.updatedAt, now)}
         </Text>
         <BindingChip agentId={agentId} section={section} hostId={hostId} workspaceId={workspaceId} theme={theme} />
+        <Pressable accessibilityRole="button" accessibilityLabel={`Ask the agent to refresh the section ${section.name}`} hitSlop={6} style={{ paddingHorizontal: 4 }} onPress={requestRefresh}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>↻</Text>
+        </Pressable>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`Clear the section ${section.name}`}
@@ -133,6 +145,7 @@ function AgentPad({ pad, onExpand, ...shared }: Shared & { pad: Pad; onExpand?: 
   const title = useAgent(pad.agentId, (agent) => agent.title);
   const clearPad = useRpc(padClearRpc);
   const queryClient = useQueryClient();
+  const reminder = reminderNote(pad, shared.now);
   const styles = useMemo(
     () =>
       StyleSheet.create({
@@ -156,6 +169,7 @@ function AgentPad({ pad, onExpand, ...shared }: Shared & { pad: Pad; onExpand?: 
           {title ?? pad.agentId}
         </Text>
         <Text style={styles.muted}>updated {age(pad.updatedAt, shared.now)} ago</Text>
+        {reminder ? <Text style={styles.muted}>· {reminder}</Text> : null}
         {onExpand ? (
           <Pressable accessibilityRole="button" accessibilityLabel="Open the pad as a full panel" style={styles.action} onPress={onExpand}>
             <Text style={styles.muted}>Expand</Text>
@@ -178,6 +192,14 @@ function AgentPad({ pad, onExpand, ...shared }: Shared & { pad: Pad; onExpand?: 
       ))}
     </View>
   );
+}
+
+/** What the agent did with the stale-pad reminder, when it held it off. */
+function reminderNote(pad: Pad, now: number): string | null {
+  if (pad.reminder?.dismissed) return "reminders dismissed";
+  const until = pad.reminder?.snoozedUntil;
+  if (!until || Date.parse(until) <= now) return null;
+  return `reminders snoozed ${age(new Date(now).toISOString(), Date.parse(until))}`;
 }
 
 function usePadsInWorkspace(workspaceId: string) {

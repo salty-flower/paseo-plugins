@@ -14,7 +14,16 @@ The `/pad` command, the Command Center and the workspace's panel list open a pan
 Buttons in the pad send their text to that agent, prefixed with `[pad: <section>]`.
 Tap a section's binding chip to edit its workspace, external reference, or display label.
 Your correction survives later agent writes to that section.
+**↻** beside a section asks the agent to refresh that section.
 **✕** beside a section deletes that section; **Clear** deletes the whole pad.
+Either deletion is also sent to the agent, so it knows not to write the section back unprompted.
+
+When an agent's pad goes an hour without a write, Pad sends the agent one `[pad]` reminder,
+and no other until the agent writes the pad again.
+The agent can ask to be reminded again after a number of minutes, or dismiss reminders until its next write;
+the pad header shows when it did.
+Archived agents get no reminder.
+The reminder starts once a Paseo client has opened or an agent session has started after the daemon starts.
 
 Pads are stored as JSON under `plugin-data/pad/` in the Paseo home on the daemon machine and survive restarts.
 The panel and the pills refresh every few seconds rather than instantly.

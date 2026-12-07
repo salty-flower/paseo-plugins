@@ -28,8 +28,8 @@ const hook = registerHooks({
     return next(specifier, context);
   },
 });
-const { padEventSchema, padInteractionRpc, sectionId } = await import("../plugins/pad/shared/pad.ts");
-const { clearPad, overrideBinding, putSection, readPad, readPadSnapshot, removeSection } = await import("../plugins/pad/server/pad-store.ts");
+const { STALE_AFTER_MS, nextReminderAt, padEventSchema, padInteractionRpc, padStaleReminder, sectionId } = await import("../plugins/pad/shared/pad.ts");
+const { claimReminder, clearPad, overrideBinding, putSection, readPad, readPadSnapshot, removeSection, snoozeReminder } = await import("../plugins/pad/server/pad-store.ts");
 const { padRoot, publishPadEvent, startPadEventStream } = await import("../plugins/pad/server/pad-events.ts");
 const { getsPadTool, isPadToolName, padTool } = await import("../plugins/pad/server/pad-tool.ts");
 const { padButtonLabels } = await import("../plugins/pad/client/pad-button-labels.ts");
@@ -146,7 +146,7 @@ test("a subscriber receives snapshot bindings, pad coverage, then live events", 
   await writeFile(corrupt, "{broken JSON");
   t.after(() => rm(corrupt));
   const deleted = await putSection("deleted", "router", "Gone", "content", routerBinding);
-  assert.equal(await removeSection("deleted", sectionId(deleted.sections[0])), true);
+  assert.equal((await removeSection("deleted", sectionId(deleted.sections[0])))?.name, "Gone");
 
   const scanFinished = Promise.withResolvers();
   const sendSnapshot = Promise.withResolvers();
@@ -251,9 +251,9 @@ test("a subscriber receives snapshot bindings, pad coverage, then live events", 
   const toolResult = await padTool.execute(toolInput, { agent: { id: "stream", workspaceId: "new-router" } });
   assert.match(toolResult.text, /^Deleted/);
   await assertRemoval(otherId);
-  assert.equal(await removeSection("stream", id), true);
+  assert.equal((await removeSection("stream", id))?.name, "Workstream");
   await assertRemoval(id);
-  assert.equal(await removeSection("stream", id), false);
+  assert.equal(await removeSection("stream", id), null);
   const extra = await putSection("stream", "new-router", "Another unbound section", "content");
   await clearPad("stream");
   await assertRemoval(unboundId);
@@ -353,15 +353,15 @@ test("a section is removed by id and never takes a recreated namesake with it", 
   await putSection("remove", "router", "Keep", 'root = Text("keep")');
   const { sections } = await putSection("remove", "router", "Done", 'root = Text("done")');
   const doneId = sectionId(sections[1]);
-  assert.equal(await removeSection("remove", doneId), true);
+  assert.equal((await removeSection("remove", doneId))?.name, "Done");
   assert.deepEqual(
     (await readPad("remove")).sections.map((section) => section.name),
     ["Keep"],
   );
-  assert.equal(await removeSection("remove", doneId), false);
+  assert.equal(await removeSection("remove", doneId), null);
 
   await putSection("remove", "router", "Done", 'root = Text("again")');
-  assert.equal(await removeSection("remove", doneId), false);
+  assert.equal(await removeSection("remove", doneId), null);
   assert.equal((await readPad("remove")).sections.length, 2);
 
   for (const section of (await readPad("remove")).sections) await removeSection("remove", sectionId(section));
@@ -373,4 +373,43 @@ test("the pad tool is recognized under each harness's name and no other", () => 
   for (const name of ["mcp__paseo__pad2", "mcp__paseo_pad", "mcp_paseo__pad", "mcp_paseo_render_ui", "paseo.padx", "xpaseo.pad", "pad"]) {
     assert.equal(isPadToolName(name), false, name);
   }
+});
+
+test("a stale pad is reminded once per quiet stretch, and the agent's snooze or dismissal overrides that", async () => {
+  const written = Date.parse((await putSection("stale", "router", "Workstream", 'root = Text("w")')).sections[0].updatedAt);
+  assert.equal(nextReminderAt(await readPad("stale")), written + STALE_AFTER_MS);
+  assert.equal(await claimReminder("stale", written + STALE_AFTER_MS - 1), null);
+
+  const firstAt = written + STALE_AFTER_MS;
+  const reminded = await claimReminder("stale", firstAt);
+  assert.match(padStaleReminder(reminded, firstAt), /^\[pad\] Your pad has not changed in 1h: Workstream \(1h\)\./);
+  assert.equal(await claimReminder("stale", firstAt), null, "a second check in the same minute sends nothing");
+  assert.equal(nextReminderAt(await readPad("stale")), null, "no second reminder for the same quiet stretch");
+  assert.equal(await claimReminder("stale", firstAt + 30 * STALE_AFTER_MS), null);
+
+  // The agent asked to hear again: one more reminder, then quiet again.
+  await snoozeReminder("stale", 10, firstAt);
+  const snoozedAt = firstAt + 10 * 60_000;
+  assert.equal(nextReminderAt(await readPad("stale")), snoozedAt);
+  assert.ok(await claimReminder("stale", snoozedAt));
+  assert.equal(nextReminderAt(await readPad("stale")), null);
+
+  await snoozeReminder("stale", "dismiss", snoozedAt);
+  assert.equal(nextReminderAt(await readPad("stale")), null);
+
+  // The next write lifts the dismissal and restarts the hour from that write.
+  const rewritten = Date.parse((await putSection("stale", "router", "Workstream", 'root = Text("w2")')).sections[0].updatedAt);
+  assert.equal(nextReminderAt(await readPad("stale")), rewritten + STALE_AFTER_MS);
+  assert.equal(await snoozeReminder("nobody", 10), null);
+});
+
+test("the pad tool snoozes with or without a section and refuses an empty call", async () => {
+  const context = { agent: { id: "snoozer", workspaceId: "router" } };
+  const call = (input) => padTool.execute(padTool.input.parse(input), context);
+  assert.match((await call({ snooze: 30 })).text, /no pad/);
+  assert.match((await call({ section: "Workstream", ui: 'root = Text("w")', snooze: "dismiss" })).text, /^Saved .* No stale-pad reminder until your next write\.$/);
+  assert.equal((await readPad("snoozer")).reminder?.dismissed, true, "the snooze applies after the write, so the write cannot lift it");
+  assert.match((await call({ snooze: 30 })).text, /^Next stale-pad reminder no earlier than /);
+  assert.equal((await call({})).isError, true);
+  assert.throws(() => padTool.input.parse({ snooze: 0 }));
 });
