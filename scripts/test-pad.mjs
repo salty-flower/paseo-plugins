@@ -31,7 +31,7 @@ const hook = registerHooks({
 const { padEventSchema, padInteractionRpc, sectionId } = await import("../plugins/pad/shared/pad.ts");
 const { clearPad, overrideBinding, putSection, readPad, readPadSnapshot, removeSection } = await import("../plugins/pad/server/pad-store.ts");
 const { padRoot, publishPadEvent, startPadEventStream } = await import("../plugins/pad/server/pad-events.ts");
-const { getsPadTool, padTool } = await import("../plugins/pad/server/pad-tool.ts");
+const { getsPadTool, isPadToolName, padTool } = await import("../plugins/pad/server/pad-tool.ts");
 const { padButtonLabels } = await import("../plugins/pad/client/pad-button-labels.ts");
 const { decisionMessage, readDecision } = await import("../plugins/pad/shared/core/decisions.ts");
 const { fixAllMessage, fixThisMessage, readFindings } = await import("../plugins/pad/shared/core/findings.ts");
@@ -366,4 +366,11 @@ test("a section is removed by id and never takes a recreated namesake with it", 
 
   for (const section of (await readPad("remove")).sections) await removeSection("remove", sectionId(section));
   assert.equal(await readPad("remove"), null);
+});
+
+test("the pad tool is recognized under each harness's name and no other", () => {
+  for (const name of ["mcp__paseo__pad", "mcp_paseo_pad", "paseo.pad"]) assert.equal(isPadToolName(name), true, name);
+  for (const name of ["mcp__paseo__pad2", "mcp__paseo_pad", "mcp_paseo__pad", "mcp_paseo_render_ui", "paseo.padx", "xpaseo.pad", "pad"]) {
+    assert.equal(isPadToolName(name), false, name);
+  }
 });

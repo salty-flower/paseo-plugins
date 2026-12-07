@@ -2,7 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { loadAgentAudio, loadAgentFile, loadAgentImage, sketchFontDataUrl } from "./server/data-source";
 import { publishPadEvent, startPadEventStream } from "./server/pad-events";
 import { clearPad, listPads, overrideBinding, readPadSnapshot, removeSection } from "./server/pad-store";
-import { getsPadTool, padTool } from "./server/pad-tool";
+import { getsPadTool, isPadToolName, padTool } from "./server/pad-tool";
 import {
   createProjectReader,
   readProjectChanges,
@@ -56,7 +56,7 @@ export default function contribute(server: PluginServerContext) {
 
   // The tool only writes this plugin's own files, so it needs no prompt.
   server.on("agent.permission_requested", async ({ agent, request }, { paseo }) => {
-    if (!/^(mcp__paseo__|paseo\.)pad$/.test(request.name)) return;
+    if (!isPadToolName(request.name)) return;
     await paseo.agents.ref(agent.id).respondToPermission({ requestId: request.id, response: { behavior: "allow" } });
   });
 
