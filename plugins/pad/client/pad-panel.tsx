@@ -214,7 +214,8 @@ function usePadsInWorkspace(workspaceId: string) {
 // The composer pill opens this popover instead of the panel, so the pad shows
 // in place; Paseo hands the popover the pill's own workspace and agent. On
 // desktop the popover has a fixed width, so the content takes that width
-// instead of setting its own, and Expand opens the full panel.
+// instead of setting its own, and Expand opens the full panel. Paseo 0.20 draws
+// plugin popovers with no inner padding, so the content keeps its own.
 export function PadPopover(props: PluginButtonContentProps & { playAudio: UiRuntime["playAudio"]; onExpand: () => void }) {
   const { theme, layout, host, workspaceId, playAudio, onExpand } = props;
   const agentId = props.context === "agent" ? props.agentId : null;
@@ -223,7 +224,7 @@ export function PadPopover(props: PluginButtonContentProps & { playAudio: UiRunt
   const root = useRef<View>(null);
   const { now, wake } = usePadClock(root, query.refetch);
   return (
-    <View ref={root} collapsable={false} onPointerEnter={wake} style={{ gap: 16, alignSelf: "stretch", minWidth: 0 }}>
+    <View ref={root} collapsable={false} onPointerEnter={wake} style={{ gap: 16, padding: 12, alignSelf: "stretch", minWidth: 0 }}>
       {query.isError ? <Text style={{ color: theme.colors.statusDanger, fontSize: 12.5 }}>{query.error instanceof Error ? query.error.message : String(query.error)}</Text> : null}
       {query.isSuccess && !pad ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>This agent has no pad.</Text> : null}
       {pad ? (

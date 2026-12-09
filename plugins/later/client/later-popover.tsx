@@ -57,7 +57,8 @@ export function LaterPopover(props: PluginButtonContentProps & { onChanged: () =
 
   const styles = useMemo(
     () => ({
-      list: { gap: 10, alignSelf: "stretch" as const, minWidth: 260, maxWidth: 420 },
+      // Paseo 0.20 draws plugin popovers with no inner padding, so the list keeps its own.
+      list: { gap: 10, padding: 12, alignSelf: "stretch" as const, minWidth: 260, maxWidth: 420 },
       row: { flexDirection: "row" as const, gap: 10, alignItems: "flex-start" as const },
       body: { flex: 1, minWidth: 0, gap: 2 },
       head: { color: theme.colors.foregroundMuted, fontSize: 12 },
