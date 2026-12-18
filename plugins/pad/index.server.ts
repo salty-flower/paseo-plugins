@@ -18,7 +18,7 @@ import { createWebLookups } from "./server/web/lookups";
 // Everything below ../shared/rpc is genui's, copied in at build time from the
 // same pin, so pad sections render and load files exactly as chat blocks do.
 import { checkSpec } from "./shared/fallback";
-import { padBindRpc, padClearedNotice, padClearRpc, padInteractionRpc, padListRpc, padRemovedNotice, padRemoveSectionRpc, padsInWorkspaceRpc } from "./shared/pad";
+import { padAnsweredRpc, padBindRpc, padClearedNotice, padClearRpc, padInteractionRpc, padListRpc, padRemovedNotice, padRemoveSectionRpc, padsInWorkspaceRpc } from "./shared/pad";
 import {
   checkUiRpc,
   loadAudioRpc,
@@ -102,15 +102,13 @@ export default function contribute(server: PluginServerContext) {
     return { removed: result.removed !== null, archived: result.archived };
   });
   server.handle(padBindRpc, async ({ agentId, sectionId, binding }) => ({ section: await overrideBinding(agentId, sectionId, binding) }));
-  // A press is also kept on the section until the agent rewrites or deletes it,
-  // so the agent's next tool reply names what it has not answered.
-  server.handle(padInteractionRpc, async (interaction) => {
+  server.handle(padInteractionRpc, (interaction) => {
     publishPadEvent(interaction);
-    if (interaction.type === "button.pressed") {
-      await recordButtonPress(interaction.agentId, interaction.sectionId, interaction.buttonLabel, interaction.at).catch((error: unknown) => console.error("pad: could not record a press", error));
-    }
     return {};
   });
+  // An answer is kept on the section until the agent rewrites or deletes it,
+  // so the agent's next tool reply names what it has not answered.
+  server.handle(padAnsweredRpc, async ({ agentId, sectionId, label, at }) => ({ recorded: (await recordButtonPress(agentId, sectionId, label, at)) !== null }));
 
   // genui's renderer calls these through this plugin's own RPC namespace.
   server.handle(loadDataRpc, ({ agentId, path, raw }, { paseo }) => loadAgentFile(paseo, agentId, path, { raw }));

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { EXPLAIN_TTL_HOURS, expiredExplains, nextReminderAt, type Pad, type PadBinding, type PadFormat, type PadKind, type PadSection, padSchema, sectionId } from "../shared/pad";
+import { EXPLAIN_TTL_HOURS, nextReminderAt, type Pad, type PadBinding, type PadFormat, type PadKind, type PadSection, padSchema, sectionId } from "../shared/pad";
 import { recordBinding, recordRemoval, padRoot as root } from "./pad-events";
 
 const agentIdPattern = /^[A-Za-z0-9_-]+$/;
@@ -106,8 +106,10 @@ export function putSection(agentId: string, workspaceId: string | null, name: st
     }
     pad.workspaceId = workspaceId ?? pad.workspaceId;
     pad.updatedAt = now;
-    // A dismissal lasts until the agent's next write; a snooze keeps its time.
-    if (pad.reminder?.dismissed) {
+    // A dismissal lasts until the agent's next board write; a snooze keeps its
+    // time. Explain sections have no part in that reminder, so they leave it.
+    const touchedBoard = (next ?? previous)?.kind !== "explain";
+    if (pad.reminder?.dismissed && touchedBoard) {
       const { dismissed: _, ...rest } = pad.reminder;
       pad.reminder = Object.keys(rest).length > 0 ? rest : undefined;
     }
@@ -173,19 +175,24 @@ export function keepExplain(agentId: string, name: string, hours: number, now: n
 }
 
 /**
- * Marks expired explain sections as reminded, so two checks cannot both send
- * the note. Returns the sections to mention, empty when none are due.
+ * Marks these explain sections as reminded, after their note went out. A
+ * section the agent rewrote in the meantime carries a new expiry and is left
+ * alone. Returns the sections marked.
  */
-export function claimExplainExpiry(agentId: string, now: number = Date.now()): Promise<PadSection[]> {
+export function markExplainsReminded(agentId: string, due: readonly PadSection[], now: number = Date.now()): Promise<PadSection[]> {
   return serialized(agentId, async () => {
     const pad = await readPad(agentId);
     if (!pad) return [];
-    const due = expiredExplains(pad, now);
-    if (due.length === 0) return [];
     const at = new Date(now).toISOString();
-    for (const section of due) section.expiryRemindedAt = at;
-    await writePad(pad);
-    return due;
+    const marked: PadSection[] = [];
+    for (const section of pad.sections) {
+      const sent = due.find((entry) => sectionId(entry) === sectionId(section));
+      if (!sent || section.expiresAt !== sent.expiresAt || section.expiryRemindedAt) continue;
+      section.expiryRemindedAt = at;
+      marked.push(section);
+    }
+    if (marked.length > 0) await writePad(pad);
+    return marked;
   });
 }
 

@@ -28,14 +28,11 @@ const hook = registerHooks({
     return next(specifier, context);
   },
 });
-const { EXPLAIN_TTL_HOURS, STALE_AFTER_MS, expiredExplains, nextReminderAt, padComment, padEventSchema, padExplainExpiry, padInteractionRpc, padStaleReminder, sectionId } = await import(
-  "../plugins/pad/shared/pad.ts"
-);
-const { claimExplainExpiry, claimReminder, clearPad, overrideBinding, putSection, readPad, readPadSnapshot, recordButtonPress, removeSection, snoozeReminder } = await import(
-  "../plugins/pad/server/pad-store.ts"
-);
+const { EXPLAIN_TTL_HOURS, STALE_AFTER_MS, expiredExplains, nextReminderAt, padComment, padEventSchema, padInteractionRpc, padStaleReminder, sectionId } = await import("../plugins/pad/shared/pad.ts");
+const { claimReminder, clearPad, overrideBinding, putSection, readPad, readPadSnapshot, recordButtonPress, removeSection, snoozeReminder } = await import("../plugins/pad/server/pad-store.ts");
 const { lintSection } = await import("../plugins/pad/server/pad-lint.ts");
-const { deleteAndTell } = await import("../plugins/pad/server/pad-reminder.ts");
+const { deleteAndTell, remindExpiredExplains } = await import("../plugins/pad/server/pad-reminder.ts");
+const { trackAnswers } = await import("../plugins/pad/client/pad-answer.ts");
 const { specProblems } = await import("../plugins/pad/shared/fallback.ts");
 const { padRoot, publishPadEvent, startPadEventStream } = await import("../plugins/pad/server/pad-events.ts");
 const { getsPadTool, isPadToolName, padTool } = await import("../plugins/pad/server/pad-tool.ts");
@@ -548,14 +545,38 @@ test("explain sections expire after 48 hours into one low-priority note, and nev
   assert.equal(nextReminderAt(await readPad("explain")), boardAt + STALE_AFTER_MS, "an explain write does not restart the board's hour");
   assert.doesNotMatch(padStaleReminder(await readPad("explain"), boardAt + STALE_AFTER_MS), /diagram|deploys/);
 
-  assert.deepEqual(await claimExplainExpiry("explain", at + 2 * HOUR - 1), []);
-  const due = await claimExplainExpiry("explain", at + EXPLAIN_TTL_HOURS * HOUR);
-  assert.deepEqual(due.map((section) => section.name).sort(), ["Another diagram", "How deploys flow"]);
-  assert.deepEqual(await claimExplainExpiry("explain", at + 100 * HOUR), [], "one note per expiry");
-  assert.match(
-    padExplainExpiry(due, at + EXPLAIN_TTL_HOURS * HOUR),
-    /^\[pad\] Low priority: explain sections "How deploys flow" \(written 2d ago\), "Another diagram".*keepHours.*Nothing is deleted for you\.$/,
-  );
+  // The agent as the reminder sees it: running or idle, archived, and whether a send gets through.
+  const agent = { status: "idle", archivedAt: null, fails: false, sent: [] };
+  const paseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: agent.status, archivedAt: agent.archivedAt } }),
+        send: async (text, options) => {
+          if (agent.fails) throw new Error("daemon unreachable");
+          agent.sent.push([text, options.activeTurnBehavior]);
+        },
+      }),
+    },
+  };
+  const remind = async (now) => remindExpiredExplains(paseo, await readPad("explain"), now);
+  const dueAt = at + EXPLAIN_TTL_HOURS * HOUR;
+  assert.equal(await remind(at + 2 * HOUR - 1), "none");
+
+  agent.status = "running";
+  assert.equal(await remind(dueAt), "busy", "a running agent is not interrupted");
+  agent.status = "idle";
+  agent.fails = true;
+  assert.equal(await remind(dueAt), "failed");
+  assert.equal(expiredExplains(await readPad("explain"), dueAt).length, 2, "a skipped or failed round leaves both due for the next check");
+  assert.deepEqual(agent.sent, []);
+
+  agent.fails = false;
+  assert.equal(await remind(dueAt), "sent");
+  assert.equal(agent.sent.length, 1);
+  const [[text, behavior]] = agent.sent;
+  assert.equal(behavior, "steer", "Paseo refuses a queued message from a plugin, which has no agent of its own");
+  assert.match(text, /^\[pad\] Low priority: explain sections "How deploys flow" \(written 2d ago\), "Another diagram".*keepHours.*Nothing is deleted for you\.$/);
+  assert.equal(await remind(at + 100 * HOUR), "none", "one note per expiry");
   assert.equal((await readPad("explain")).sections.length, 3, "expiry deletes nothing");
 
   const kept = await call({ section: "How deploys flow", keepHours: 24 });
@@ -635,4 +656,31 @@ test("no section name may contain the middle dot or its lookalikes, old ones inc
   assert.match(rewrite.text, /Delete "Old · name" with `ui: ""` and write it under the new name/);
   assert.match((await call({ section: "Old · name", ui: "" })).text, /^Deleted/, "an old name can still be deleted");
   assert.match((await call({ section: "MR 12: review", kind: "status", ui: 'root = Text("w")' })).text, /^Saved/);
+});
+
+test("only a board change lifts the agent's dismissal of the stale reminder", async () => {
+  await putSection("dismiss", "router", "Progress", 'root = Text("w")');
+  await snoozeReminder("dismiss", "dismiss");
+  await putSection("dismiss", "router", "Diagram", `root = ${flowchart}`, undefined, { kind: "explain" });
+  assert.equal((await readPad("dismiss")).reminder?.dismissed, true, "an explain write keeps the dismissal");
+  await putSection("dismiss", "router", "Diagram", null);
+  assert.equal((await readPad("dismiss")).reminder?.dismissed, true, "an explain delete keeps it too");
+  assert.equal(nextReminderAt(await readPad("dismiss")), null);
+  await putSection("dismiss", "router", "Progress", 'root = Text("w2")');
+  assert.equal((await readPad("dismiss")).reminder?.dismissed, undefined, "a board write lifts it");
+});
+
+test("a section counts as answered only when a press actually sent the agent a message", () => {
+  const recorded = [];
+  const answers = trackAnswers((label) => recorded.push(label));
+  answers.pressed("Open the MR");
+  answers.pressed("Copy the command");
+  assert.deepEqual(recorded, [], "link, copy, set and queue buttons send nothing");
+  answers.pressed("Push now");
+  answers.delivered();
+  assert.deepEqual(recorded, ["Push now"]);
+  answers.delivered("Comment");
+  answers.delivered("Refresh");
+  answers.delivered();
+  assert.deepEqual(recorded, ["Push now", "Comment", "Refresh", "Reply"], "a send without a press, such as a Form's own submit, still counts");
 });

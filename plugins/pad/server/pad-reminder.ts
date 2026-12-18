@@ -1,6 +1,6 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { expiredExplains, nextReminderAt, padExplainExpiry, padStaleReminder } from "../shared/pad";
-import { claimExplainExpiry, claimReminder, listPads } from "./pad-store";
+import { expiredExplains, nextReminderAt, type Pad, padExplainExpiry, padStaleReminder } from "../shared/pad";
+import { claimReminder, listPads, markExplainsReminded } from "./pad-store";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -11,11 +11,42 @@ const CHECK_MS = 60_000;
  * interrupting it, as pad buttons do. Delivery is best effort: the user's
  * action already happened, so a failed note is logged, not raised.
  */
-export function notifyAgent(paseo: PaseoApi, agentId: string, text: string, activeTurnBehavior: "steer" | "queue" = "steer"): Promise<void> {
+export function notifyAgent(paseo: PaseoApi, agentId: string, text: string): Promise<boolean> {
   return paseo.agents
     .ref(agentId)
-    .send(text, { activeTurnBehavior })
-    .catch((error: unknown) => console.error(`pad: could not notify agent ${agentId}`, error));
+    .send(text, { activeTurnBehavior: "steer" })
+    .then(
+      () => true,
+      (error: unknown) => {
+        console.error(`pad: could not notify agent ${agentId}`, error);
+        return false;
+      },
+    );
+}
+
+/**
+ * Sends one note about expired explain sections, at a quiet moment. A plugin
+ * has no agent of its own to send from, and Paseo refuses a queued message
+ * without one, so instead of queueing it waits: while the agent is running,
+ * this round skips it. Only a note that went out marks the sections; a failed
+ * send or a skipped round tries again on the next check. Archived and missing
+ * agents are marked without a note, as the stale reminder does.
+ */
+export async function remindExpiredExplains(paseo: PaseoApi, pad: Pad, now: number = Date.now()): Promise<"sent" | "busy" | "failed" | "gone" | "none"> {
+  const due = expiredExplains(pad, now);
+  if (due.length === 0) return "none";
+  const found = await paseo.agents
+    .ref(pad.agentId)
+    .refresh()
+    .catch(() => null);
+  if (!found || found.agent.archivedAt) {
+    await markExplainsReminded(pad.agentId, due, now);
+    return "gone";
+  }
+  if (found.agent.status === "running") return "busy";
+  if (!(await notifyAgent(paseo, pad.agentId, padExplainExpiry(due, now)))) return "failed";
+  await markExplainsReminded(pad.agentId, due, now);
+  return "sent";
 }
 
 async function isLive(api: PaseoApi, agentId: string): Promise<boolean> {
@@ -55,8 +86,8 @@ export async function deleteAndTell<T>(
 /**
  * Reminds an agent once when its board has gone an hour without a write; the
  * next reminder waits for the agent's next write or the snooze it asked for.
- * Explain sections past their shelf life get one low-priority note each,
- * queued behind the agent's turn; nothing is deleted for it.
+ * Explain sections past their shelf life get one low-priority note, sent
+ * between the agent's turns (remindExpiredExplains); nothing is deleted.
  * Archived and deleted agents are skipped, but still claimed, so each costs
  * one lookup per quiet stretch.
  *
@@ -71,12 +102,7 @@ export function startStaleReminders(): { attach(paseo: PaseoApi): void; stop(): 
   const check = async (api: PaseoApi) => {
     const now = Date.now();
     for (const candidate of await listPads()) {
-      if (expiredExplains(candidate, now).length > 0) {
-        const expired = await claimExplainExpiry(candidate.agentId, now);
-        if (expired.length > 0 && (await isLive(api, candidate.agentId))) {
-          await notifyAgent(api, candidate.agentId, padExplainExpiry(expired, now), "queue");
-        }
-      }
+      await remindExpiredExplains(api, candidate, now);
       const due = nextReminderAt(candidate);
       if (due === null || due > now) continue;
       const pad = await claimReminder(candidate.agentId, now);

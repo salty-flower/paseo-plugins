@@ -180,6 +180,17 @@ export const padRemoveSectionRpc = defineRpc({
   output: z.object({ removed: z.boolean(), archived: z.literal(true).optional() }),
 });
 
+/**
+ * A message from a section reached its agent: the user answered it. Kept on
+ * the section until the agent's next write or delete. Presses that send
+ * nothing are reported only as `button.pressed` events.
+ */
+export const padAnsweredRpc = defineRpc({
+  name: "pad.answered",
+  input: z.object({ agentId: z.string().min(1), sectionId: z.string().min(1), label: z.string().min(1).max(1024), at: z.iso.datetime() }),
+  output: z.object({ recorded: z.boolean() }),
+});
+
 export const padBindRpc = defineRpc({
   name: "pad.bind",
   input: z.object({ agentId: z.string().min(1), sectionId: z.string().min(1), binding: padBindingSchema }),
@@ -272,9 +283,9 @@ export function padStaleReminder(pad: Pad, now: number = Date.now()): string {
 }
 
 /**
- * What the agent hears when explain sections pass their shelf life. It is
- * queued behind the agent's current turn rather than steered into it: keeping
- * or dropping a diagram can wait.
+ * What the agent hears when explain sections pass their shelf life. It goes
+ * out only while the agent is not running a turn: keeping or dropping a
+ * diagram can wait.
  */
 export function padExplainExpiry(sections: readonly PadSection[], now: number = Date.now()): string {
   const names = sections.map((section) => `${JSON.stringify(section.name)} (written ${age(section.updatedAt, now)} ago)`).join(", ");

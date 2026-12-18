@@ -12,6 +12,7 @@ import {
   explainSections,
   type Pad,
   type PadSection,
+  padAnsweredRpc,
   padClearRpc,
   padComment,
   padInteractionRpc,
@@ -24,6 +25,7 @@ import {
 } from "../shared/pad";
 // genui's renderer, copied in at build time from the same pin.
 import { AppBlockView, SpecBlockView } from "./live-ui";
+import { trackAnswers } from "./pad-answer";
 import { BindingChip } from "./pad-binding";
 import { PadButtonContext } from "./pad-buttons";
 import { usePadClock } from "./pad-clock";
@@ -70,8 +72,11 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
     },
     [interaction, sectionKey, timeZone],
   );
+  const answered = useRpc(padAnsweredRpc);
+  const answers = useMemo(() => trackAnswers((label) => void answered({ ...sectionKey, label, at: new Date().toISOString() }).catch(() => undefined)), [answered, sectionKey]);
   const reportButton = useCallback(
     (buttonLabel: string) => {
+      answers.pressed(buttonLabel);
       void interaction({
         ...sectionKey,
         type: "button.pressed",
@@ -80,7 +85,7 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
         buttonLabel,
       }).catch(() => undefined);
     },
-    [interaction, sectionKey, timeZone],
+    [interaction, sectionKey, timeZone, answers],
   );
   const reportSurface = useMemo(() => sharePadDwell(JSON.stringify([hostId, agentId, id]), reportView), [hostId, agentId, id, reportView]);
   const ref = usePadVisibility(viewport, reportSurface);
@@ -95,11 +100,14 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
         .ref(agentId)
         .send(padReply(section.name, text), { activeTurnBehavior: "steer" })
         .then(
-          () => toast.show("Sent to the agent", { variant: "success" }),
+          () => {
+            answers.delivered();
+            toast.show("Sent to the agent", { variant: "success" });
+          },
           (error: unknown) => toast.error(`Not sent: ${error instanceof Error ? error.message : String(error)}`),
         );
     },
-    [paseo, toast, agentId, section.name],
+    [paseo, toast, agentId, section.name, answers],
   );
   const requestRefresh = useCallback(() => {
     reportButton(REFRESH_LABEL);
@@ -107,23 +115,27 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
       .ref(agentId)
       .send(padRefreshRequest(section.name), { activeTurnBehavior: "steer" })
       .then(
-        () => toast.show("Asked the agent to refresh this section", { variant: "success" }),
+        () => {
+          answers.delivered(REFRESH_LABEL);
+          toast.show("Asked the agent to refresh this section", { variant: "success" });
+        },
         (error: unknown) => toast.error(`Not sent: ${error instanceof Error ? error.message : String(error)}`),
       );
-  }, [paseo, toast, agentId, section.name, reportButton]);
+  }, [paseo, toast, agentId, section.name, reportButton, answers]);
   const [commenting, setCommenting] = useState(false);
   const sendComment = useCallback(
     async (text: string) => {
       reportButton(COMMENT_LABEL);
       try {
         await paseo.agents.ref(agentId).send(padComment(section.name, text), { activeTurnBehavior: "steer" });
+        answers.delivered(COMMENT_LABEL);
         toast.show("Comment sent to the agent", { variant: "success" });
         setCommenting(false);
       } catch (error) {
         toast.error(`Not sent: ${error instanceof Error ? error.message : String(error)}`);
       }
     },
-    [paseo, toast, agentId, section.name, reportButton],
+    [paseo, toast, agentId, section.name, reportButton, answers],
   );
   const muted = { color: theme.colors.foregroundMuted, fontSize: 12 };
   const [asking, setAsking] = useState(false);
@@ -144,36 +156,40 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
   const action = section.kind === "action";
   return (
     <View ref={ref} collapsable={false} style={[{ gap: 6 }, action ? { borderLeftWidth: 3, borderLeftColor: theme.colors.accent, paddingLeft: 10 } : null]}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Text style={{ ...muted, flex: 1 }} numberOfLines={1}>
+      {/* On a narrow pad the controls wrap below the name as one group, so the
+          name and age keep at least 200px and may take two lines. */}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", columnGap: 6, rowGap: 4 }}>
+        <Text style={{ ...muted, flexGrow: 1, flexShrink: 1, flexBasis: 200, minWidth: 0 }} numberOfLines={2}>
           <Text style={action ? { color: theme.colors.accent, fontWeight: "600" } : null}>{section.name}</Text> · {age(section.updatedAt, now)}
         </Text>
-        {section.lastButtonPress ? (
-          <Text
-            accessibilityLabel={`You answered with ${section.lastButtonPress.label}; the agent has not updated this section yet`}
-            style={{ color: theme.colors.statusWarning, fontSize: 11 }}
-            numberOfLines={1}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, maxWidth: "100%" }}>
+          {section.lastButtonPress ? (
+            <Text
+              accessibilityLabel={`You answered with ${section.lastButtonPress.label}; the agent has not updated this section yet`}
+              style={{ color: theme.colors.statusWarning, fontSize: 11 }}
+              numberOfLines={1}
+            >
+              answered
+            </Text>
+          ) : null}
+          <BindingChip agentId={agentId} section={section} hostId={hostId} workspaceId={workspaceId} theme={theme} />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Comment on the section ${section.name}`}
+            accessibilityState={{ expanded: commenting }}
+            hitSlop={6}
+            style={{ paddingHorizontal: 4 }}
+            onPress={() => setCommenting(!commenting)}
           >
-            answered
-          </Text>
-        ) : null}
-        <BindingChip agentId={agentId} section={section} hostId={hostId} workspaceId={workspaceId} theme={theme} />
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`Comment on the section ${section.name}`}
-          accessibilityState={{ expanded: commenting }}
-          hitSlop={6}
-          style={{ paddingHorizontal: 4 }}
-          onPress={() => setCommenting(!commenting)}
-        >
-          <Icon name="MessageSquare" size={12} color={commenting ? theme.colors.foreground : theme.colors.foregroundMuted} />
-        </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel={`Ask the agent to refresh the section ${section.name}`} hitSlop={6} style={{ paddingHorizontal: 4 }} onPress={requestRefresh}>
-          <Text style={muted}>↻</Text>
-        </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel={`Clear the section ${section.name}`} hitSlop={6} style={{ paddingHorizontal: 4 }} onPress={() => void remove()}>
-          <Text style={muted}>✕</Text>
-        </Pressable>
+            <Icon name="MessageSquare" size={12} color={commenting ? theme.colors.foreground : theme.colors.foregroundMuted} />
+          </Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel={`Ask the agent to refresh the section ${section.name}`} hitSlop={6} style={{ paddingHorizontal: 4 }} onPress={requestRefresh}>
+            <Text style={muted}>↻</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel={`Clear the section ${section.name}`} hitSlop={6} style={{ paddingHorizontal: 4 }} onPress={() => void remove()}>
+            <Text style={muted}>✕</Text>
+          </Pressable>
+        </View>
         {asking ? <WakeConfirm what={`the section "${section.name}"`} theme={theme} onChoose={(wake) => void remove(wake)} onCancel={() => setAsking(false)} /> : null}
       </View>
       {commenting ? <CommentBox section={section.name} theme={theme} onSend={sendComment} onCancel={() => setCommenting(false)} /> : null}

@@ -27,7 +27,7 @@ Tap a section's binding chip to edit its workspace, external reference, or displ
 Your correction survives later agent writes to that section.
 The comment button beside a section opens a box; what you type is sent to the agent prefixed with `[pad: <section>]`, so you never copy the heading.
 **↻** beside a section asks the agent to refresh that section.
-Pad remembers your last press, comment or refresh on a section, marks it *answered*,
+Pad remembers your last button, comment or refresh that sent the agent a message from a section (a link or copy button does not count), marks it *answered*,
 and names it in every tool reply until the agent rewrites or deletes that section.
 **✕** beside a section deletes that section; **Clear** deletes the whole pad.
 Either deletion is also sent to the agent, so it knows not to write the section back unprompted.
@@ -36,7 +36,7 @@ That message wakes an archived agent, so on an archived agent's pad Pad first as
 When an agent's board goes an hour without a write, Pad sends the agent one `[pad]` reminder,
 and no other until the agent writes the board again; explain sections neither trigger nor reset it.
 An explain section instead lasts 48 hours, or as long as the agent asked for;
-then the agent gets one low-priority note, queued behind its current turn, to keep it or delete it. Nothing is deleted for it.
+then the agent gets one low-priority note, sent only while it is not in the middle of a turn, to keep it or delete it. Nothing is deleted for it.
 The agent can ask to be reminded again after a number of minutes, or dismiss reminders until its next write;
 the pad header shows when it did.
 Archived agents get no reminder.
