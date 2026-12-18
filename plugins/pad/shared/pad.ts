@@ -10,6 +10,15 @@ export const SECTION_SPEC_MAX = 20_000;
  * containing it could not be told apart from two names, so new sections may not.
  */
 export const NAME_SEPARATOR = " · ";
+/** The middle dot and the dots agents type in its place. */
+const SEPARATOR_LOOKALIKES = /[\u00B7\u2022\u2219\u22C5\u30FB\uFF65]/;
+
+/** Why a section name cannot be written, or null when it can. */
+export function sectionNameProblem(name: string): string | null {
+  const dot = SEPARATOR_LOOKALIKES.exec(name)?.[0];
+  if (!dot) return null;
+  return `Section names may not contain "${dot}": the pad uses "·" to separate a section's name from its age, so the name would read as two things. Use a colon, a dash or parentheses instead, for example "MR 42: review".`;
+}
 
 /**
  * What a section is for. `action`: waits on the user to decide or do
@@ -152,16 +161,23 @@ export const padListRpc = defineRpc({
   }),
 });
 
+/**
+ * Whether a user deletion is sent to the agent. Sending wakes an archived
+ * agent, so when the agent is archived and `wake` is absent, nothing is
+ * deleted and the reply says `archived`: the client asks the user, then calls
+ * again with their choice.
+ */
+const wake = z.boolean().optional();
 export const padClearRpc = defineRpc({
   name: "pad.clear",
-  input: z.object({ agentId: z.string().min(1) }),
-  output: z.object({ cleared: z.boolean() }),
+  input: z.object({ agentId: z.string().min(1), wake }),
+  output: z.object({ cleared: z.boolean(), archived: z.literal(true).optional() }),
 });
 
 export const padRemoveSectionRpc = defineRpc({
   name: "pad.remove_section",
-  input: z.object({ agentId: z.string().min(1), sectionId: z.string().min(1) }),
-  output: z.object({ removed: z.boolean() }),
+  input: z.object({ agentId: z.string().min(1), sectionId: z.string().min(1), wake }),
+  output: z.object({ removed: z.boolean(), archived: z.literal(true).optional() }),
 });
 
 export const padBindRpc = defineRpc({

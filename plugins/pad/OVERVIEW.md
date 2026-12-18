@@ -14,6 +14,7 @@ The spec is checked before it is saved, counting only what you see without openi
 diagram sources, code, button actions and closed Details cost nothing.
 A spec that does not compile, a table wider than three columns, an explain section with no diagram or other picture,
 a Diagram the pad cannot draw, or a section half again over its length limit is refused, and the pad keeps the previous version.
+Section names may not contain "·" or a dot like it, since the pad shows each section as "name · age".
 Smaller problems, such as one long line or too many status sections, are saved and returned to the agent as warnings to fix.
 An explain section may also be raw HTML/SVG; that one runs only on desktop and web (mobile shows its source) and cannot send anything back to the agent.
 Agents started by another agent do not get the tool,
@@ -30,6 +31,7 @@ Pad remembers your last press, comment or refresh on a section, marks it *answer
 and names it in every tool reply until the agent rewrites or deletes that section.
 **✕** beside a section deletes that section; **Clear** deletes the whole pad.
 Either deletion is also sent to the agent, so it knows not to write the section back unprompted.
+That message wakes an archived agent, so on an archived agent's pad Pad first asks whether to delete quietly or wake the agent.
 
 When an agent's board goes an hour without a write, Pad sends the agent one `[pad]` reminder,
 and no other until the agent writes the board again; explain sections neither trigger nor reset it.

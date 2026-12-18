@@ -8,7 +8,6 @@ import {
   EXPLAIN_TTL_HOURS,
   EXPLAIN_TTL_MAX_HOURS,
   explainSections,
-  NAME_SEPARATOR,
   type Pad,
   type PadBinding,
   type PadFormat,
@@ -20,6 +19,7 @@ import {
   SECTION_NAME_MAX,
   SECTION_SPEC_MAX,
   SNOOZE_MAX_MINUTES,
+  sectionNameProblem,
 } from "../shared/pad";
 import { loadAgentFile } from "./data-source";
 import { lintBoard, lintSection } from "./pad-lint";
@@ -105,6 +105,7 @@ export const padTool = defineAgentTool({
     "Diagram draws `flowchart`/`graph` (no subgraph) and `sequenceDiagram` only; put detail in node `details`.",
     'Explain sections may set `format: "app"` and pass HTML/SVG instead of a spec, for an infographic genui cannot draw. It runs only on desktop and web (mobile shows its source), and it cannot send anything back to you: put buttons in a ```ui section.',
     "A section keeps its kind; to change it, delete the section first.",
+    'Never put "·" (or • ・) in a section name: the pad shows "name · age", so it reads as a separator. Use a colon or dash instead.',
     '`ui: ""` deletes the section. Omit `ui` to read the section back; with `keepHours`, omitting `ui` only extends an explain section\'s shelf life.',
     "Optional binding: { workspaceId?, ref?, label? }. Use ref for an external reference. Omission keeps the binding. User overrides take precedence.",
     "Buttons in the pad send you their text prefixed `[pad: <section>]`; so do the user's comment, refresh and delete buttons. Every reply lists the pad by area and flags sections the user answered that you have not rewritten since.",
@@ -187,8 +188,12 @@ async function writeSection(write: Write, { agent, paseo }: Context): Promise<Re
   if (format === "app" && kind !== "explain")
     return { isError: true, text: 'Not saved. `format: "app"` is for explain sections only: the board must work on mobile and send button presses back to you.' };
   if (keepHours !== undefined && kind !== "explain") return { isError: true, text: "Not saved. `keepHours` applies to explain sections only." };
-  const previous = (await readPad(agent.id))?.sections.find((entry) => entry.name === section);
-  if (!previous && section.includes(NAME_SEPARATOR.trim())) return { isError: true, text: `Not saved. Section names may not contain "${NAME_SEPARATOR.trim()}"; pick another heading.` };
+  const existing = (await readPad(agent.id))?.sections.some((entry) => entry.name === section);
+  const nameProblem = sectionNameProblem(section);
+  if (nameProblem) {
+    const rename = existing ? ` Delete "${section}" with \`ui: ""\` and write it under the new name.` : "";
+    return { isError: true, text: `Not saved. ${nameProblem}${rename}` };
+  }
 
   let warnings: string[] = [];
   let visibleChars: number | undefined;

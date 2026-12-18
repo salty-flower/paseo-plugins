@@ -35,6 +35,7 @@ const { claimExplainExpiry, claimReminder, clearPad, overrideBinding, putSection
   "../plugins/pad/server/pad-store.ts"
 );
 const { lintSection } = await import("../plugins/pad/server/pad-lint.ts");
+const { deleteAndTell } = await import("../plugins/pad/server/pad-reminder.ts");
 const { specProblems } = await import("../plugins/pad/shared/fallback.ts");
 const { padRoot, publishPadEvent, startPadEventStream } = await import("../plugins/pad/server/pad-events.ts");
 const { getsPadTool, isPadToolName, padTool } = await import("../plugins/pad/server/pad-tool.ts");
@@ -498,10 +499,6 @@ test("the tool requires a kind to write, keeps it, and refuses to move a section
   assert.match(wide.text, /^Not saved; the pad keeps the previous version/);
   const warned = await call({ section: "Narrow", kind: "status", ui: 'root = Table(["a", "b", "c"], [["1", "2", "3"]])' });
   assert.match(warned.text, /^Saved "Narrow" \(status\)\.\nLINT WARNING, saved anyway/);
-
-  const dotted = await call({ section: "MR 12 · review", kind: "status", ui: 'root = Text("w")' });
-  assert.equal(dotted.isError, true);
-  assert.match(dotted.text, /may not contain "·"/);
 });
 
 test("pads written before kinds read as status and keep that kind", async () => {
@@ -587,4 +584,55 @@ test("app HTML is for explain sections only and skips the ui checks", async () =
 
 test("a comment reaches the agent prefixed with its section, like a button", () => {
   assert.equal(padComment("Pick a database", "  Why not SQLite?\n"), "[pad: Pick a database] Why not SQLite?");
+});
+
+test("a deletion on an archived agent's pad waits for the user to choose whether to wake it", async () => {
+  const fakePaseo = (archivedAt) => {
+    const sent = [];
+    return { sent, paseo: { agents: { ref: () => ({ refresh: async () => ({ agent: { archivedAt } }), send: async (text) => sent.push(text) }) } } };
+  };
+  const removeOnce = () => {
+    let calls = 0;
+    const remove = async () => {
+      calls++;
+      return { name: "Done" };
+    };
+    return { remove, calls: () => calls };
+  };
+  const notice = (removed) => `removed ${removed.name}`;
+
+  const archived = fakePaseo("2026-12-01T00:00:00.000Z");
+  const asked = removeOnce();
+  assert.deepEqual(await deleteAndTell(archived.paseo, "a", undefined, asked.remove, notice), { removed: null, archived: true });
+  assert.equal(asked.calls(), 0, "nothing is deleted before the user chooses");
+
+  const quiet = removeOnce();
+  assert.deepEqual(await deleteAndTell(archived.paseo, "a", false, quiet.remove, notice), { removed: { name: "Done" } });
+  await sleep(0);
+  assert.deepEqual(archived.sent, [], "deleting quietly sends nothing, so the agent stays asleep");
+
+  assert.deepEqual((await deleteAndTell(archived.paseo, "a", true, removeOnce().remove, notice)).removed, { name: "Done" });
+  await sleep(0);
+  assert.deepEqual(archived.sent, ["removed Done"]);
+
+  const live = fakePaseo(null);
+  assert.deepEqual((await deleteAndTell(live.paseo, "b", undefined, removeOnce().remove, notice)).removed, { name: "Done" });
+  await sleep(0);
+  assert.deepEqual(live.sent, ["removed Done"], "a live agent is told without asking");
+});
+
+test("no section name may contain the middle dot or its lookalikes, old ones included", async () => {
+  const context = { agent: { id: "dots", workspaceId: "router" } };
+  const call = (input) => padTool.execute(padTool.input.parse(input), context);
+  for (const name of ["MR 12 · review", "MR 12•review", "MR 12・review"]) {
+    const refused = await call({ section: name, kind: "status", ui: 'root = Text("w")' });
+    assert.equal(refused.isError, true, name);
+    assert.match(refused.text, /may not contain/);
+  }
+  await putSection("dots", "router", "Old · name", 'root = Text("old")');
+  const rewrite = await call({ section: "Old · name", kind: "status", ui: 'root = Text("new")' });
+  assert.equal(rewrite.isError, true);
+  assert.match(rewrite.text, /Delete "Old · name" with `ui: ""` and write it under the new name/);
+  assert.match((await call({ section: "Old · name", ui: "" })).text, /^Deleted/, "an old name can still be deleted");
+  assert.match((await call({ section: "MR 12: review", kind: "status", ui: 'root = Text("w")' })).text, /^Saved/);
 });

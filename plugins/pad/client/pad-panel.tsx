@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginButtonContentProps, type PluginWorkspacePanelProps, useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
-import { TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type RefObject, useCallback, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
@@ -126,6 +126,18 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
     [paseo, toast, agentId, section.name, reportButton],
   );
   const muted = { color: theme.colors.foregroundMuted, fontSize: 12 };
+  const [asking, setAsking] = useState(false);
+  // `wake` is absent on the first press; an archived agent sends us back here to ask.
+  const remove = async (wake?: boolean) => {
+    try {
+      const result = await removeSection({ agentId, sectionId: id, wake });
+      if (result.archived) return setAsking(true);
+      setAsking(false);
+      await queryClient.invalidateQueries({ queryKey: ["pad", workspaceId] });
+    } catch (error) {
+      toast.error(`Not cleared: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
   // A rewrite starts fresh: old input state and a recorded answer belong to the
   // old card. LiveUi reads both in useState initializers, so the key remounts it.
   const stateKey = `paseo.pad:${agentId}:${section.name}:${section.updatedAt}`;
@@ -159,22 +171,10 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
         <Pressable accessibilityRole="button" accessibilityLabel={`Ask the agent to refresh the section ${section.name}`} hitSlop={6} style={{ paddingHorizontal: 4 }} onPress={requestRefresh}>
           <Text style={muted}>↻</Text>
         </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`Clear the section ${section.name}`}
-          hitSlop={6}
-          style={{ paddingHorizontal: 4 }}
-          onPress={async () => {
-            try {
-              await removeSection({ agentId, sectionId: id });
-              await queryClient.invalidateQueries({ queryKey: ["pad", workspaceId] });
-            } catch (error) {
-              toast.error(`Not cleared: ${error instanceof Error ? error.message : String(error)}`);
-            }
-          }}
-        >
+        <Pressable accessibilityRole="button" accessibilityLabel={`Clear the section ${section.name}`} hitSlop={6} style={{ paddingHorizontal: 4 }} onPress={() => void remove()}>
           <Text style={muted}>✕</Text>
         </Pressable>
+        {asking ? <WakeConfirm what={`the section "${section.name}"`} theme={theme} onChoose={(wake) => void remove(wake)} onCancel={() => setAsking(false)} /> : null}
       </View>
       {commenting ? <CommentBox section={section.name} theme={theme} onSend={sendComment} onCancel={() => setCommenting(false)} /> : null}
       {section.format === "app" ? (
@@ -197,6 +197,34 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
         </PadButtonContext.Provider>
       )}
     </View>
+  );
+}
+
+/**
+ * Asked when the user deletes from an archived agent's pad: telling the agent
+ * about the deletion wakes it, which the user may not want.
+ */
+function WakeConfirm({ what, theme, onChoose, onCancel }: { what: string; theme: PluginTheme; onChoose: (wake: boolean) => void; onCancel: () => void }) {
+  const button = { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 6, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.border };
+  return (
+    <Modal title="This agent is archived" open onOpenChange={(open) => !open && onCancel()}>
+      <Modal.Content contentContainerStyle={{ gap: 12 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>
+          Pad tells the agent when you delete {what}, and a message wakes an archived agent. Delete without telling it, or wake it so it knows?
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, justifyContent: "flex-end" }}>
+          <Pressable accessibilityRole="button" onPress={onCancel} style={button}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>Cancel</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" onPress={() => onChoose(true)} style={button}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 12.5 }}>Delete and wake the agent</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" onPress={() => onChoose(false)} style={[button, { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent }]}>
+            <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5 }}>Delete quietly</Text>
+          </Pressable>
+        </View>
+      </Modal.Content>
+    </Modal>
   );
 }
 
@@ -267,6 +295,18 @@ function AgentPad({ pad, onExpand, ...shared }: Shared & { pad: Pad; onExpand?: 
   const clearPad = useRpc(padClearRpc);
   const queryClient = useQueryClient();
   const reminder = reminderNote(pad, shared.now);
+  const [asking, setAsking] = useState(false);
+  const toast = useToast();
+  const clear = async (wake?: boolean) => {
+    try {
+      const result = await clearPad({ agentId: pad.agentId, wake });
+      if (result.archived) return setAsking(true);
+      setAsking(false);
+      await queryClient.invalidateQueries({ queryKey: ["pad", shared.workspaceId] });
+    } catch (error) {
+      toast.error(`Not cleared: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
   const styles = useMemo(
     () =>
       StyleSheet.create({
@@ -306,17 +346,10 @@ function AgentPad({ pad, onExpand, ...shared }: Shared & { pad: Pad; onExpand?: 
             <Text style={styles.muted}>Expand</Text>
           </Pressable>
         ) : null}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`Clear the pad of ${title ?? pad.agentId}`}
-          style={styles.action}
-          onPress={async () => {
-            await clearPad({ agentId: pad.agentId });
-            await queryClient.invalidateQueries({ queryKey: ["pad", shared.workspaceId] });
-          }}
-        >
+        <Pressable accessibilityRole="button" accessibilityLabel={`Clear the pad of ${title ?? pad.agentId}`} style={styles.action} onPress={() => void clear()}>
           <Text style={styles.muted}>Clear</Text>
         </Pressable>
+        {asking ? <WakeConfirm what="the whole pad" theme={theme} onChoose={(wake) => void clear(wake)} onCancel={() => setAsking(false)} /> : null}
       </View>
       {explain.length === 0 ? (
         sectionList(board)

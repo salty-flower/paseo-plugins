@@ -27,6 +27,32 @@ async function isLive(api: PaseoApi, agentId: string): Promise<boolean> {
 }
 
 /**
+ * Runs a user deletion and tells the agent about it, unless that would wake an
+ * archived agent the user was not asked about. With `wake` absent and the
+ * agent archived, nothing is deleted and the result says so. `wake: false`
+ * deletes without a word to the agent. An agent the daemon cannot find is not
+ * archived: it simply misses the note, as before.
+ */
+export async function deleteAndTell<T>(
+  paseo: PaseoApi,
+  agentId: string,
+  wake: boolean | undefined,
+  remove: () => Promise<T | null>,
+  notice: (removed: T) => string,
+): Promise<{ removed: T | null; archived?: true }> {
+  if (wake === undefined) {
+    const found = await paseo.agents
+      .ref(agentId)
+      .refresh()
+      .catch(() => null);
+    if (found?.agent.archivedAt) return { removed: null, archived: true };
+  }
+  const removed = await remove();
+  if (removed !== null && wake !== false) void notifyAgent(paseo, agentId, notice(removed));
+  return { removed };
+}
+
+/**
  * Reminds an agent once when its board has gone an hour without a write; the
  * next reminder waits for the agent's next write or the snooze it asked for.
  * Explain sections past their shelf life get one low-priority note each,

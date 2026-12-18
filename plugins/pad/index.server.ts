@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { loadAgentAudio, loadAgentFile, loadAgentImage, sketchFontDataUrl } from "./server/data-source";
 import { publishPadEvent, startPadEventStream } from "./server/pad-events";
-import { notifyAgent, startStaleReminders } from "./server/pad-reminder";
+import { deleteAndTell, startStaleReminders } from "./server/pad-reminder";
 import { clearPad, listPads, overrideBinding, readPadSnapshot, recordButtonPress, removeSection } from "./server/pad-store";
 import { getsPadTool, isPadToolName, padTool } from "./server/pad-tool";
 import {
@@ -81,15 +81,25 @@ export default function contribute(server: PluginServerContext) {
   });
   // The agent hears about a deletion only once it happened, and without waiting
   // for delivery: the user's click already did what it asked.
-  server.handle(padClearRpc, async ({ agentId }, { paseo }) => {
-    const cleared = await clearPad(agentId);
-    if (cleared) void notifyAgent(paseo, agentId, padClearedNotice);
-    return { cleared: cleared !== null };
+  server.handle(padClearRpc, async ({ agentId, wake }, { paseo }) => {
+    const result = await deleteAndTell(
+      paseo,
+      agentId,
+      wake,
+      () => clearPad(agentId),
+      () => padClearedNotice,
+    );
+    return { cleared: result.removed !== null, archived: result.archived };
   });
-  server.handle(padRemoveSectionRpc, async ({ agentId, sectionId }, { paseo }) => {
-    const removed = await removeSection(agentId, sectionId);
-    if (removed) void notifyAgent(paseo, agentId, padRemovedNotice(removed.name));
-    return { removed: removed !== null };
+  server.handle(padRemoveSectionRpc, async ({ agentId, sectionId, wake }, { paseo }) => {
+    const result = await deleteAndTell(
+      paseo,
+      agentId,
+      wake,
+      () => removeSection(agentId, sectionId),
+      (removed) => padRemovedNotice(removed.name),
+    );
+    return { removed: result.removed !== null, archived: result.archived };
   });
   server.handle(padBindRpc, async ({ agentId, sectionId, binding }) => ({ section: await overrideBinding(agentId, sectionId, binding) }));
   // A press is also kept on the section until the agent rewrites or deletes it,
