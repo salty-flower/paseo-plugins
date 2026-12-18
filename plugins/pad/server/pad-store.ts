@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { nextReminderAt, type Pad, type PadBinding, type PadSection, padSchema, sectionId } from "../shared/pad";
+import { EXPLAIN_TTL_HOURS, expiredExplains, nextReminderAt, type Pad, type PadBinding, type PadFormat, type PadKind, type PadSection, padSchema, sectionId } from "../shared/pad";
 import { recordBinding, recordRemoval, padRoot as root } from "./pad-events";
 
 const agentIdPattern = /^[A-Za-z0-9_-]+$/;
@@ -54,8 +54,33 @@ function bindingChanges(pad: Pad, previous: PadSection | undefined, next: PadSec
   }
 }
 
-/** Replaces one section, or deletes it when `ui` is null; new sections go last. */
-export function putSection(agentId: string, workspaceId: string | null, name: string, ui: string | null, binding?: PadBinding): Promise<Pad | null> {
+/** A write that would move a section to another kind; the agent deletes it first, so moving is deliberate. */
+export class KindChangeError extends Error {
+  readonly section: string;
+  readonly from: PadKind;
+  readonly to: PadKind;
+  constructor(section: string, from: PadKind, to: PadKind) {
+    super(`"${section}" is a ${from} section. To make it ${to}, delete it first (\`ui: ""\`), then write it again with \`kind: "${to}"\`.`);
+    this.section = section;
+    this.from = from;
+    this.to = to;
+  }
+}
+
+export interface SectionOptions {
+  /** Required to change nothing about an existing section's kind; a new section without one is status. */
+  kind?: PadKind;
+  format?: PadFormat;
+  /** Explain only: hours until the agent is asked whether to keep it. */
+  keepHours?: number;
+  visibleChars?: number;
+}
+
+/**
+ * Replaces one section, or deletes it when `ui` is null; new sections go last.
+ * A rewrite drops the user's recorded press: the agent has answered it.
+ */
+export function putSection(agentId: string, workspaceId: string | null, name: string, ui: string | null, binding?: PadBinding, options: SectionOptions = {}): Promise<Pad | null> {
   return serialized(agentId, async () => {
     const now = new Date().toISOString();
     const pad = (await readPad(agentId)) ?? { agentId, workspaceId, sections: [], updatedAt: now };
@@ -67,10 +92,15 @@ export function putSection(agentId: string, workspaceId: string | null, name: st
       if (index === -1) return pad.sections.length === 0 ? null : pad;
       pad.sections.splice(index, 1);
     } else {
+      const kind = options.kind ?? previous?.kind ?? "status";
+      if (previous && previous.kind !== kind) throw new KindChangeError(name, previous.kind, kind);
       // User overrides stay in effect across agent writes.
       const effective = previous?.userOverride || binding === undefined ? previous?.binding : binding;
       const id = previous ? previous.id : randomUUID();
-      next = { id, name, ui, updatedAt: now, binding: effective, userOverride: previous?.userOverride };
+      next = { id, name, ui, updatedAt: now, binding: effective, userOverride: previous?.userOverride, kind };
+      if (options.format === "app") next.format = "app";
+      if (options.visibleChars !== undefined) next.visibleChars = options.visibleChars;
+      if (kind === "explain") next.expiresAt = new Date(Date.parse(now) + (options.keepHours ?? EXPLAIN_TTL_HOURS) * 3_600_000).toISOString();
       if (index === -1) pad.sections.push(next);
       else pad.sections[index] = next;
     }
@@ -110,6 +140,52 @@ export function overrideBinding(agentId: string, id: string, binding: PadBinding
     await writePad(pad);
     bindingChanges(pad, previous, next, now);
     return next;
+  });
+}
+
+/**
+ * Records the user's press, comment or refresh on a section, so the agent's
+ * tool replies and reminders can say the section waits on it. Null when the
+ * section is gone; the press still reached the agent.
+ */
+export function recordButtonPress(agentId: string, id: string, label: string, at: string): Promise<PadSection | null> {
+  return serialized(agentId, async () => {
+    const pad = await readPad(agentId);
+    const section = pad?.sections.find((entry) => sectionId(entry) === id);
+    if (!pad || !section) return null;
+    section.lastButtonPress = { at, label };
+    await writePad(pad);
+    return section;
+  });
+}
+
+/** Moves an explain section's shelf life to `hours` from now without rewriting it. */
+export function keepExplain(agentId: string, name: string, hours: number, now: number = Date.now()): Promise<PadSection | null> {
+  return serialized(agentId, async () => {
+    const pad = await readPad(agentId);
+    const section = pad?.sections.find((entry) => entry.name === name);
+    if (!pad || !section || section.kind !== "explain") return null;
+    section.expiresAt = new Date(now + hours * 3_600_000).toISOString();
+    delete section.expiryRemindedAt;
+    await writePad(pad);
+    return section;
+  });
+}
+
+/**
+ * Marks expired explain sections as reminded, so two checks cannot both send
+ * the note. Returns the sections to mention, empty when none are due.
+ */
+export function claimExplainExpiry(agentId: string, now: number = Date.now()): Promise<PadSection[]> {
+  return serialized(agentId, async () => {
+    const pad = await readPad(agentId);
+    if (!pad) return [];
+    const due = expiredExplains(pad, now);
+    if (due.length === 0) return [];
+    const at = new Date(now).toISOString();
+    for (const section of due) section.expiryRemindedAt = at;
+    await writePad(pad);
+    return due;
   });
 }
 

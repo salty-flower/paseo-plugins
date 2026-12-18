@@ -3,8 +3,30 @@ import { z } from "zod";
 
 /** Longest section name; a heading, not a sentence. */
 export const SECTION_NAME_MAX = 60;
-/** Longest spec per section; the daemon caps one RPC value far above this. */
-export const SECTION_SPEC_MAX = 24_000;
+/** Longest spec per section: genui's compiler refuses a longer ```ui source (LIMITS.sourceChars). */
+export const SECTION_SPEC_MAX = 20_000;
+/**
+ * Separates names in older tool replies and in the stale reminder; a name
+ * containing it could not be told apart from two names, so new sections may not.
+ */
+export const NAME_SEPARATOR = " · ";
+
+/**
+ * What a section is for. `action`: waits on the user to decide or do
+ * something. `status`: where a workstream stands. `explain`: a diagram or
+ * walkthrough to read. The first two make up the board; explain sections have
+ * their own column, no hourly reminder, and a shelf life instead.
+ */
+export const PAD_KINDS = ["action", "status", "explain"] as const;
+export const padKindSchema = z.enum(PAD_KINDS);
+export type PadKind = z.infer<typeof padKindSchema>;
+/** How a section's source is drawn: a genui ```ui spec, or ```app HTML (explain only). */
+export const padFormatSchema = z.enum(["ui", "app"]);
+export type PadFormat = z.infer<typeof padFormatSchema>;
+/** How long an explain section lasts before its agent is asked whether to keep it. */
+export const EXPLAIN_TTL_HOURS = 48;
+/** Longest shelf life the agent may give an explain section: thirty days. */
+export const EXPLAIN_TTL_MAX_HOURS = 30 * 24;
 
 export const padBindingSchema = z.object({
   workspaceId: z.string().trim().min(1).max(256).optional(),
@@ -20,8 +42,34 @@ export const padSectionSchema = z.object({
   updatedAt: z.string(),
   binding: padBindingSchema.optional(),
   userOverride: z.boolean().optional(),
+  /** Pads written before sections had a kind hold progress, so they read as status. */
+  kind: padKindSchema.default("status"),
+  format: padFormatSchema.optional(),
+  /** The user's last press, comment or refresh on this section; the agent's next write or delete clears it. */
+  lastButtonPress: z.object({ at: z.string(), label: z.string() }).optional(),
+  /** Explain only: when the agent gets asked whether to keep it, and when it was. */
+  expiresAt: z.string().optional(),
+  expiryRemindedAt: z.string().optional(),
+  /** First-screen characters at the last write, for the board-wide budget. */
+  visibleChars: z.number().int().nonnegative().optional(),
 });
 export type PadSection = z.infer<typeof padSectionSchema>;
+/** A section as the store's callers write it; `kind` falls back to status. */
+export type PadSectionInput = z.input<typeof padSectionSchema>;
+
+export function isBoard(section: PadSection): boolean {
+  return section.kind !== "explain";
+}
+
+/** The board's action sections first, then status, each in the agent's order. */
+export function boardSections(pad: Pad): PadSection[] {
+  return [...pad.sections.filter((section) => section.kind === "action"), ...pad.sections.filter((section) => section.kind === "status")];
+}
+
+/** Explain sections, newest first. */
+export function explainSections(pad: Pad): PadSection[] {
+  return pad.sections.filter((section) => section.kind === "explain").sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+}
 
 export function sectionId(section: PadSection): string {
   return section.id ?? `name:${section.name}`;
@@ -53,9 +101,12 @@ export const STALE_AFTER_MS = 60 * 60_000;
 /** Longest snooze the agent may ask for: a week. */
 export const SNOOZE_MAX_MINUTES = 7 * 24 * 60;
 
-/** The agent's last write; section times move only when the agent writes them. */
+/**
+ * The agent's last write to the board; section times move only when the agent
+ * writes them. Explain sections do not count: they go stale by shelf life.
+ */
 export function lastAgentWrite(pad: Pad): number {
-  return Math.max(0, ...pad.sections.map((section) => Date.parse(section.updatedAt)));
+  return Math.max(0, ...pad.sections.filter(isBoard).map((section) => Date.parse(section.updatedAt)));
 }
 
 /**
@@ -64,12 +115,18 @@ export function lastAgentWrite(pad: Pad): number {
  * stretch gets one reminder, so a pad nobody tends is not nagged forever.
  */
 export function nextReminderAt(pad: Pad): number | null {
+  if (!pad.sections.some(isBoard)) return null;
   const reminder = pad.reminder ?? {};
   const lastWrite = lastAgentWrite(pad);
   if (reminder.dismissed) return null;
   if (reminder.remindedAt && Date.parse(reminder.remindedAt) >= lastWrite) return null;
   const snoozed = reminder.snoozedUntil ? Date.parse(reminder.snoozedUntil) : 0;
   return Math.max(lastWrite + STALE_AFTER_MS, snoozed);
+}
+
+/** Explain sections past their shelf life that their agent has not been asked about yet. */
+export function expiredExplains(pad: Pad, now: number = Date.now()): PadSection[] {
+  return pad.sections.filter((section) => section.kind === "explain" && section.expiresAt !== undefined && Date.parse(section.expiresAt) <= now && !section.expiryRemindedAt);
 }
 
 /** Every pad whose owner runs in this workspace, oldest owner first. */
@@ -162,6 +219,15 @@ export function padReply(section: string, text: string): string {
   return `[pad: ${section}] ${text}`;
 }
 
+/** What the section's comment box sends: the user's words, so the agent knows which section they are about. */
+export function padComment(section: string, text: string): string {
+  return padReply(section, text.trim());
+}
+
+/** The label a comment or a refresh is recorded under, as if it were a button. */
+export const COMMENT_LABEL = "Comment";
+export const REFRESH_LABEL = "Refresh";
+
 /** What the section's refresh button sends. */
 export function padRefreshRequest(section: string): string {
   return padReply(section, "Refresh this section: check where this work stands now and rewrite the section with the pad tool.");
@@ -178,11 +244,27 @@ export const padClearedNotice = "[pad] The user cleared your pad. Write a sectio
 /** What the agent hears when its pad has gone an hour without a write. */
 export function padStaleReminder(pad: Pad, now: number = Date.now()): string {
   const since = new Date(lastAgentWrite(pad)).toISOString();
-  const sections = pad.sections.map((section) => `${section.name} (${age(section.updatedAt, now)})`).join(", ");
+  const board = boardSections(pad);
+  const sections = board.map((section) => `${section.name} (${age(section.updatedAt, now)})`).join(", ");
+  const answered = board.filter((section) => section.lastButtonPress).map((section) => JSON.stringify(section.name));
   return [
     `[pad] Your pad has not changed in ${age(since, now)}: ${sections}.`,
     "Rewrite the sections that are out of date.",
+    ...(answered.length > 0 ? [`The user already answered ${answered.join(", ")}: update or delete ${answered.length === 1 ? "it" : "them"}.`] : []),
     "This is the only reminder until your next write. If the pad is still current, there is nothing to do; to be reminded again later, call the pad tool with `snooze: <minutes>`.",
+  ].join(" ");
+}
+
+/**
+ * What the agent hears when explain sections pass their shelf life. It is
+ * queued behind the agent's current turn rather than steered into it: keeping
+ * or dropping a diagram can wait.
+ */
+export function padExplainExpiry(sections: readonly PadSection[], now: number = Date.now()): string {
+  const names = sections.map((section) => `${JSON.stringify(section.name)} (written ${age(section.updatedAt, now)} ago)`).join(", ");
+  return [
+    `[pad] Low priority: explain section${sections.length === 1 ? "" : "s"} ${names} reached the end of ${sections.length === 1 ? "its" : "their"} shelf life.`,
+    'If one is still worth reading, keep it with the pad tool: `section` and `keepHours`, no `ui`. Otherwise delete it with `ui: ""`. Nothing is deleted for you.',
   ].join(" ");
 }
 

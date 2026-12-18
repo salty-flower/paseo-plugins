@@ -36,11 +36,11 @@ An unpatched daemon answers "Background work is no longer available to stop".
 
 ## Pad bindings and events
 
-The agent can call `pad(section, ui, binding)` with any of `workspaceId`, `ref`, and `label` in the binding.
+The agent can call `pad(section, kind, ui, binding)` with any of `workspaceId`, `ref`, and `label` in the binding.
 `workspaceId` identifies a Paseo workspace, `ref` is an opaque string chosen by the caller, and `label` is the title shown in the binding chip.
 Each field accepts up to 256 characters, and Pad preserves the reference verbatim.
 Each supplied binding replaces the agent's previous declaration. An empty object clears its fields.
-Existing `pad(section, ui)` calls preserve the stored binding, and a read returns the active binding alongside the spec.
+Writes without a binding preserve the stored binding, and a read returns the active binding alongside the spec.
 Tap the section's binding chip to choose a Paseo workspace and edit the external reference and label.
 Blank fields clear those values.
 A saved correction stays in effect on later agent writes.

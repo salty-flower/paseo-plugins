@@ -1,12 +1,29 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginButtonContentProps, type PluginWorkspacePanelProps, useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
-import { useToast } from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/react-native";
+import { TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { type RefObject, useCallback, useMemo, useRef } from "react";
+import { type RefObject, useCallback, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import { age, type Pad, type PadSection, padClearRpc, padInteractionRpc, padRefreshRequest, padRemoveSectionRpc, padReply, padsInWorkspaceRpc, sectionId } from "../shared/pad";
+import {
+  age,
+  boardSections,
+  COMMENT_LABEL,
+  explainSections,
+  type Pad,
+  type PadSection,
+  padClearRpc,
+  padComment,
+  padInteractionRpc,
+  padRefreshRequest,
+  padRemoveSectionRpc,
+  padReply,
+  padsInWorkspaceRpc,
+  REFRESH_LABEL,
+  sectionId,
+} from "../shared/pad";
 // genui's renderer, copied in at build time from the same pin.
-import { SpecBlockView } from "./live-ui";
+import { AppBlockView, SpecBlockView } from "./live-ui";
 import { BindingChip } from "./pad-binding";
 import { PadButtonContext } from "./pad-buttons";
 import { usePadClock } from "./pad-clock";
@@ -16,6 +33,8 @@ import type { UiRuntime } from "./runtime";
 import { openWorkspaceFile } from "./web";
 
 const POLL_MS = 3000;
+/** Narrower than this, the board and the explain column share the width as tabs. */
+const TWO_COLUMNS_MIN_WIDTH = 820;
 
 interface Shared {
   hostId: string;
@@ -83,6 +102,7 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
     [paseo, toast, agentId, section.name],
   );
   const requestRefresh = useCallback(() => {
+    reportButton(REFRESH_LABEL);
     paseo.agents
       .ref(agentId)
       .send(padRefreshRequest(section.name), { activeTurnBehavior: "steer" })
@@ -90,19 +110,54 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
         () => toast.show("Asked the agent to refresh this section", { variant: "success" }),
         (error: unknown) => toast.error(`Not sent: ${error instanceof Error ? error.message : String(error)}`),
       );
-  }, [paseo, toast, agentId, section.name]);
+  }, [paseo, toast, agentId, section.name, reportButton]);
+  const [commenting, setCommenting] = useState(false);
+  const sendComment = useCallback(
+    async (text: string) => {
+      reportButton(COMMENT_LABEL);
+      try {
+        await paseo.agents.ref(agentId).send(padComment(section.name, text), { activeTurnBehavior: "steer" });
+        toast.show("Comment sent to the agent", { variant: "success" });
+        setCommenting(false);
+      } catch (error) {
+        toast.error(`Not sent: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    },
+    [paseo, toast, agentId, section.name, reportButton],
+  );
+  const muted = { color: theme.colors.foregroundMuted, fontSize: 12 };
   // A rewrite starts fresh: old input state and a recorded answer belong to the
   // old card. LiveUi reads both in useState initializers, so the key remounts it.
   const stateKey = `paseo.pad:${agentId}:${section.name}:${section.updatedAt}`;
+  const action = section.kind === "action";
   return (
-    <View ref={ref} collapsable={false} style={{ gap: 6 }}>
+    <View ref={ref} collapsable={false} style={[{ gap: 6 }, action ? { borderLeftWidth: 3, borderLeftColor: theme.colors.accent, paddingLeft: 10 } : null]}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, flex: 1 }}>
-          {section.name} · {age(section.updatedAt, now)}
+        <Text style={{ ...muted, flex: 1 }} numberOfLines={1}>
+          <Text style={action ? { color: theme.colors.accent, fontWeight: "600" } : null}>{section.name}</Text> · {age(section.updatedAt, now)}
         </Text>
+        {section.lastButtonPress ? (
+          <Text
+            accessibilityLabel={`You answered with ${section.lastButtonPress.label}; the agent has not updated this section yet`}
+            style={{ color: theme.colors.statusWarning, fontSize: 11 }}
+            numberOfLines={1}
+          >
+            answered
+          </Text>
+        ) : null}
         <BindingChip agentId={agentId} section={section} hostId={hostId} workspaceId={workspaceId} theme={theme} />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Comment on the section ${section.name}`}
+          accessibilityState={{ expanded: commenting }}
+          hitSlop={6}
+          style={{ paddingHorizontal: 4 }}
+          onPress={() => setCommenting(!commenting)}
+        >
+          <Icon name="MessageSquare" size={12} color={commenting ? theme.colors.foreground : theme.colors.foregroundMuted} />
+        </Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel={`Ask the agent to refresh the section ${section.name}`} hitSlop={6} style={{ paddingHorizontal: 4 }} onPress={requestRefresh}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>↻</Text>
+          <Text style={muted}>↻</Text>
         </Pressable>
         <Pressable
           accessibilityRole="button"
@@ -118,30 +173,96 @@ function Section({ agentId, section, theme, compact, platform, playAudio, hostId
             }
           }}
         >
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>✕</Text>
+          <Text style={muted}>✕</Text>
         </Pressable>
       </View>
-      <PadButtonContext.Provider value={reportButton}>
-        <SpecBlockView
-          key={stateKey}
-          code={section.ui}
-          complete
-          stateKey={stateKey}
-          scope={{ agentId }}
-          send={send}
-          openFile={platform === "web" ? openWorkspaceFile : null}
-          playAudio={playAudio}
-          theme={theme}
-          compact={compact}
-          platform={platform}
-        />
-      </PadButtonContext.Provider>
+      {commenting ? <CommentBox section={section.name} theme={theme} onSend={sendComment} onCancel={() => setCommenting(false)} /> : null}
+      {section.format === "app" ? (
+        <AppBlockView key={stateKey} html={section.ui} complete theme={theme} />
+      ) : (
+        <PadButtonContext.Provider value={reportButton}>
+          <SpecBlockView
+            key={stateKey}
+            code={section.ui}
+            complete
+            stateKey={stateKey}
+            scope={{ agentId }}
+            send={send}
+            openFile={platform === "web" ? openWorkspaceFile : null}
+            playAudio={playAudio}
+            theme={theme}
+            compact={compact}
+            platform={platform}
+          />
+        </PadButtonContext.Provider>
+      )}
     </View>
   );
 }
 
+/**
+ * A comment on one section, sent like a button: the agent hears
+ * `[pad: <section>] <text>`, so the user never copies the heading.
+ */
+function CommentBox({ section, theme, onSend, onCancel }: { section: string; theme: PluginTheme; onSend: (text: string) => Promise<void>; onCancel: () => void }) {
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const empty = draft.trim() === "";
+  const button = { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 6, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.border };
+  const submit = async () => {
+    if (empty || sending) return;
+    setSending(true);
+    await onSend(draft);
+    setSending(false);
+  };
+  return (
+    <View style={{ gap: 6 }}>
+      <TextInput
+        accessibilityLabel={`Comment on ${section}`}
+        placeholder={`Comment on "${section}"…`}
+        placeholderTextColor={theme.colors.foregroundMuted}
+        value={draft}
+        onChangeText={setDraft}
+        multiline
+        autoFocus
+        maxLength={4000}
+        style={{
+          minHeight: 56,
+          color: theme.colors.foreground,
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+          borderWidth: StyleSheet.hairlineWidth,
+          borderRadius: 6,
+          padding: 8,
+          fontSize: 13,
+        }}
+      />
+      <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
+        <Pressable accessibilityRole="button" onPress={onCancel} style={button}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>Cancel</Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ disabled: empty || sending }}
+          disabled={empty || sending}
+          onPress={() => void submit()}
+          style={[button, { backgroundColor: empty ? "transparent" : theme.colors.accent, borderColor: empty ? theme.colors.border : theme.colors.accent }]}
+        >
+          <Text style={{ color: empty ? theme.colors.foregroundMuted : theme.colors.accentForeground, fontSize: 12.5 }}>{sending ? "Sending…" : "Send to agent"}</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+type Area = "board" | "explain";
+
 function AgentPad({ pad, onExpand, ...shared }: Shared & { pad: Pad; onExpand?: () => void }) {
   const { theme } = shared;
+  const [width, setWidth] = useState(0);
+  const [picked, setPicked] = useState<Area | null>(null);
+  const board = boardSections(pad);
+  const explain = explainSections(pad);
   const title = useAgent(pad.agentId, (agent) => agent.title);
   const clearPad = useRpc(padClearRpc);
   const queryClient = useQueryClient();
@@ -150,6 +271,11 @@ function AgentPad({ pad, onExpand, ...shared }: Shared & { pad: Pad; onExpand?: 
     () =>
       StyleSheet.create({
         header: { flexDirection: "row", alignItems: "center", gap: 8 },
+        column: { flex: 1, minWidth: 0, gap: shared.compact ? 16 : 20 },
+        heading: { color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600", letterSpacing: 0.6, textTransform: "uppercase" },
+        tabs: { flexDirection: "row", gap: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.border },
+        tab: { paddingHorizontal: 10, paddingVertical: 6, borderBottomWidth: 2, borderBottomColor: "transparent", marginBottom: -StyleSheet.hairlineWidth },
+        tabOn: { borderBottomColor: theme.colors.accent },
         title: { flex: 1, minWidth: 0, color: theme.colors.foreground, fontSize: 15, fontWeight: "600" },
         muted: { color: theme.colors.foregroundMuted, fontSize: 12.5 },
         action: {
@@ -160,10 +286,15 @@ function AgentPad({ pad, onExpand, ...shared }: Shared & { pad: Pad; onExpand?: 
           borderColor: theme.colors.border,
         },
       }),
-    [theme],
+    [theme, shared.compact],
   );
+  // The popover is narrow by design, so it always uses tabs; the panel splits
+  // into two columns once it is wide enough for both.
+  const twoColumns = !onExpand && !shared.compact && width >= TWO_COLUMNS_MIN_WIDTH;
+  const area: Area = picked ?? (board.length === 0 ? "explain" : "board");
+  const sectionList = (sections: PadSection[]) => sections.map((section) => <Section key={sectionId(section)} agentId={pad.agentId} section={section} {...shared} />);
   return (
-    <View style={{ gap: shared.compact ? 16 : 20 }}>
+    <View style={{ gap: shared.compact ? 16 : 20 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
       <View style={styles.header}>
         <Text style={styles.title} numberOfLines={1}>
           {title ?? pad.agentId}
@@ -187,9 +318,33 @@ function AgentPad({ pad, onExpand, ...shared }: Shared & { pad: Pad; onExpand?: 
           <Text style={styles.muted}>Clear</Text>
         </Pressable>
       </View>
-      {pad.sections.map((section) => (
-        <Section key={sectionId(section)} agentId={pad.agentId} section={section} {...shared} />
-      ))}
+      {explain.length === 0 ? (
+        sectionList(board)
+      ) : twoColumns ? (
+        <View style={{ flexDirection: "row", gap: 24, alignItems: "flex-start" }}>
+          <View style={styles.column}>
+            <Text style={styles.heading}>Board ({board.length})</Text>
+            {board.length === 0 ? <Text style={styles.muted}>Nothing on the board.</Text> : sectionList(board)}
+          </View>
+          <View style={[styles.column, { borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: theme.colors.border, paddingLeft: 24 }]}>
+            <Text style={styles.heading}>Explain ({explain.length})</Text>
+            {sectionList(explain)}
+          </View>
+        </View>
+      ) : (
+        <>
+          <View style={styles.tabs} accessibilityRole="tablist">
+            {(["board", "explain"] as const).map((tab) => (
+              <Pressable key={tab} accessibilityRole="tab" accessibilityState={{ selected: area === tab }} onPress={() => setPicked(tab)} style={[styles.tab, area === tab ? styles.tabOn : null]}>
+                <Text style={{ color: area === tab ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 12.5, fontWeight: area === tab ? "600" : "400" }}>
+                  {tab === "board" ? `Board (${board.length})` : `Explain (${explain.length})`}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+          {area === "board" && board.length === 0 ? <Text style={styles.muted}>Nothing on the board.</Text> : sectionList(area === "board" ? board : explain)}
+        </>
+      )}
     </View>
   );
 }

@@ -28,8 +28,14 @@ const hook = registerHooks({
     return next(specifier, context);
   },
 });
-const { STALE_AFTER_MS, nextReminderAt, padEventSchema, padInteractionRpc, padStaleReminder, sectionId } = await import("../plugins/pad/shared/pad.ts");
-const { claimReminder, clearPad, overrideBinding, putSection, readPad, readPadSnapshot, removeSection, snoozeReminder } = await import("../plugins/pad/server/pad-store.ts");
+const { EXPLAIN_TTL_HOURS, STALE_AFTER_MS, expiredExplains, nextReminderAt, padComment, padEventSchema, padExplainExpiry, padInteractionRpc, padStaleReminder, sectionId } = await import(
+  "../plugins/pad/shared/pad.ts"
+);
+const { claimExplainExpiry, claimReminder, clearPad, overrideBinding, putSection, readPad, readPadSnapshot, recordButtonPress, removeSection, snoozeReminder } = await import(
+  "../plugins/pad/server/pad-store.ts"
+);
+const { lintSection } = await import("../plugins/pad/server/pad-lint.ts");
+const { specProblems } = await import("../plugins/pad/shared/fallback.ts");
 const { padRoot, publishPadEvent, startPadEventStream } = await import("../plugins/pad/server/pad-events.ts");
 const { getsPadTool, isPadToolName, padTool } = await import("../plugins/pad/server/pad-tool.ts");
 const { padButtonLabels } = await import("../plugins/pad/client/pad-button-labels.ts");
@@ -91,7 +97,7 @@ test("List reports each row's label even when rows reuse the same action", () =>
 
 test("the router tool accepts both write forms and returns the effective binding on read", async () => {
   const context = { agent: { id: "tool", workspaceId: "router" } };
-  const call = (input) => padTool.execute(padTool.input.parse({ section: "Workstream", ...input }), context);
+  const call = (input) => padTool.execute(padTool.input.parse({ section: "Workstream", kind: "status", ...input }), context);
   const section = 'root = Text("Working")';
   assert.match((await call({ ui: section })).text, /^Saved/);
   assert.match((await call({ ui: section, binding: routerBinding })).text, /^Saved/);
@@ -407,9 +413,178 @@ test("the pad tool snoozes with or without a section and refuses an empty call",
   const context = { agent: { id: "snoozer", workspaceId: "router" } };
   const call = (input) => padTool.execute(padTool.input.parse(input), context);
   assert.match((await call({ snooze: 30 })).text, /no pad/);
-  assert.match((await call({ section: "Workstream", ui: 'root = Text("w")', snooze: "dismiss" })).text, /^Saved .* No stale-pad reminder until your next write\.$/);
+  assert.match((await call({ section: "Workstream", kind: "status", ui: 'root = Text("w")', snooze: "dismiss" })).text, /^Saved .*\nNo stale-pad reminder until your next write\.$/s);
   assert.equal((await readPad("snoozer")).reminder?.dismissed, true, "the snooze applies after the write, so the write cannot lift it");
   assert.match((await call({ snooze: 30 })).text, /^Next stale-pad reminder no earlier than /);
   assert.equal((await call({})).isError, true);
   assert.throws(() => padTool.input.parse({ snooze: 0 }));
+});
+
+// Board and explain areas.
+
+const HOUR = 3_600_000;
+const noFiles = async () => ({ ok: false, error: "no files in tests" });
+async function lint(kind, spec) {
+  const { problems, roots } = await specProblems(spec, noFiles);
+  assert.deepEqual(problems, [], spec);
+  return lintSection(kind, roots);
+}
+const words = (count) => "word ".repeat(count / 5).trim();
+const flowchart = 'Diagram("flowchart LR\\n  A[Plan] --> B[Build]\\n  B --> C[Ship]")';
+
+test("lint counts what the user sees first: diagram sources, closed Details and button actions are free", async () => {
+  const long = "x".repeat(3000);
+  const free = await lint(
+    "status",
+    `root = Stack([Text("Short line"), Diagram("flowchart LR\\n  A[${long}] --> B"), Details("More", [Text("${long}")]), Button("Go", Send("${long}")), Code("${long}")])`,
+  );
+  assert.deepEqual(free.errors, []);
+  assert.equal(free.visibleChars, "Short line".length + "More".length + "Go".length);
+  const open = await lint("status", `root = Details("More", [Text("${words(300)}")], open: true)`);
+  assert.ok(open.visibleChars >= 300);
+});
+
+test("lint refuses what the pad cannot show and warns about what it shows badly", async () => {
+  const table = (columns) => `root = Table([${Array.from({ length: columns }, (_, index) => `"c${index}"`).join(", ")}], [[${Array.from({ length: columns }, () => '"v"').join(", ")}]])`;
+  assert.match((await lint("status", table(4))).errors[0], /4 columns/);
+  assert.match((await lint("explain", table(5))).errors[0], /5 columns/);
+  const three = await lint("status", table(3));
+  assert.deepEqual(three.errors, []);
+  assert.match(three.warnings[0], /3 columns/);
+  assert.deepEqual((await lint("explain", table(3))).warnings, []);
+
+  // Soft limit warns, one and a half times it refuses.
+  const status = (chars) => `root = List([${Array.from({ length: chars / 100 }, () => `"${"y".repeat(100)}"`).join(", ")}])`;
+  const over = await lint("status", status(1300));
+  assert.deepEqual(over.errors, []);
+  assert.match(over.warnings.join("\n"), /1300 characters/);
+  assert.match((await lint("status", status(1900))).errors[0], /1900 characters/);
+  assert.match((await lint("status", `root = Text("${"z".repeat(150)}")`)).warnings[0], /150 characters/);
+  assert.deepEqual((await lint("explain", `root = Stack([${flowchart}, Text("${"z".repeat(150)}")])`)).warnings, []);
+  assert.match((await lint("status", 'root = Stack([Text("a"), Text("b"), Text("c")])')).warnings[0], /3 Text blocks/);
+  assert.match((await lint("action", 'root = Text("Should we ship?")')).warnings[0], /nothing to press/);
+  assert.deepEqual((await lint("action", 'root = Stack([Text("Should we ship?"), Button("Ship", Send("ship"))])')).warnings, []);
+});
+
+test("an explain section needs a picture, and a Diagram has to be one the pad draws", async () => {
+  assert.match((await lint("explain", 'root = Stack([Text("A long explanation"), List(["one", "two"])])')).errors[0], /picture or a structure/);
+  assert.match((await lint("explain", `root = Details("Hidden", [${flowchart}])`)).errors[0], /picture or a structure/, "a closed Details hides the picture");
+  assert.deepEqual((await lint("explain", `root = Stack([Text("How it flows"), ${flowchart}])`)).errors, []);
+  assert.deepEqual((await lint("explain", 'root = Diagram("sequenceDiagram\\n  A->>B: hello")')).errors, []);
+  assert.match((await lint("explain", 'root = Diagram("stateDiagram-v2\\n  [*] --> Idle")')).errors[0], /would show as source code/);
+  const framed = await lint("explain", 'root = Diagram("flowchart LR\\n  subgraph Box\\n  A --> B\\n  end")');
+  assert.deepEqual(framed.errors, []);
+  assert.match(framed.warnings[0], /does not draw.*subgraph Box/);
+});
+
+test("the tool requires a kind to write, keeps it, and refuses to move a section to another kind", async () => {
+  const context = { agent: { id: "kinds", workspaceId: "router" } };
+  const call = (input) => padTool.execute(padTool.input.parse(input), context);
+  const refused = await call({ section: "Progress", ui: 'root = Text("w")' });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /Pass `kind`/);
+  assert.equal(await readPad("kinds"), null, "nothing saved without a kind");
+
+  assert.match((await call({ section: "Progress", kind: "status", ui: 'root = Text("w")' })).text, /^Saved "Progress" \(status\)/);
+  const moved = await call({ section: "Progress", kind: "explain", ui: `root = ${flowchart}` });
+  assert.equal(moved.isError, true);
+  assert.match(moved.text, /is a status section.*delete it first/);
+  assert.equal((await readPad("kinds")).sections[0].kind, "status");
+  assert.match((await call({ section: "Progress", ui: "" })).text, /^Deleted/, "deleting needs no kind");
+  assert.match((await call({ section: "Progress", kind: "explain", ui: `root = ${flowchart}` })).text, /^Saved "Progress" \(explain\)/);
+
+  const wide = await call({ section: "Wide", kind: "status", ui: 'root = Table(["a", "b", "c", "d"], [["1", "2", "3", "4"]])' });
+  assert.equal(wide.isError, true);
+  assert.match(wide.text, /^Not saved; the pad keeps the previous version/);
+  const warned = await call({ section: "Narrow", kind: "status", ui: 'root = Table(["a", "b", "c"], [["1", "2", "3"]])' });
+  assert.match(warned.text, /^Saved "Narrow" \(status\)\.\nLINT WARNING, saved anyway/);
+
+  const dotted = await call({ section: "MR 12 · review", kind: "status", ui: 'root = Text("w")' });
+  assert.equal(dotted.isError, true);
+  assert.match(dotted.text, /may not contain "·"/);
+});
+
+test("pads written before kinds read as status and keep that kind", async () => {
+  const section = { name: "Old progress", ui: 'root = Text("old")', updatedAt: "2026-11-01T00:00:00.000Z" };
+  await mkdir(padRoot, { recursive: true });
+  await writeFile(path.join(padRoot, "prekind.json"), JSON.stringify({ agentId: "prekind", workspaceId: "router", sections: [section], updatedAt: section.updatedAt }));
+  assert.equal((await readPad("prekind")).sections[0].kind, "status");
+  const context = { agent: { id: "prekind", workspaceId: "router" } };
+  const moved = await padTool.execute(padTool.input.parse({ section: "Old progress", kind: "action", ui: 'root = Button("Ok", Send("ok"))' }), context);
+  assert.equal(moved.isError, true);
+  assert.equal((await putSection("prekind", "router", "Old progress", 'root = Text("new")')).sections[0].kind, "status");
+});
+
+test("a press stays on its section until the agent rewrites or deletes it, and every reply names it", async () => {
+  const context = { agent: { id: "pressed", workspaceId: "router" } };
+  const call = (input) => padTool.execute(padTool.input.parse(input), context);
+  await call({ section: "Pick a database", kind: "action", ui: 'root = Stack([Text("Which one?"), Button("Postgres", Send("postgres"))])' });
+  await call({ section: "Progress", kind: "status", ui: 'root = Text("w")' });
+  const id = sectionId((await readPad("pressed")).sections[0]);
+  const at = new Date().toISOString();
+  assert.equal((await recordButtonPress("pressed", id, "Postgres", at)).lastButtonPress.label, "Postgres");
+  assert.equal(await recordButtonPress("pressed", "gone", "Postgres", at), null);
+
+  const reply = (await call({ section: "Progress", kind: "status", ui: 'root = Text("w2")' })).text;
+  assert.match(reply, /action:\n {2}- "Pick a database": written .*; the user answered now ago via "Postgres"; update or delete this section now\nstatus:\n {2}- "Progress": written now/);
+  assert.match(padStaleReminder(await readPad("pressed")), /The user already answered "Pick a database": update or delete it\./);
+
+  await call({ section: "Pick a database", kind: "action", ui: 'root = Stack([Text("Postgres it is"), Button("Undo", Send("undo"))])' });
+  assert.equal((await readPad("pressed")).sections.find((section) => section.name === "Pick a database").lastButtonPress, undefined);
+  await recordButtonPress("pressed", id, "Undo", at);
+  await call({ section: "Pick a database", ui: "" });
+  assert.doesNotMatch((await call({ section: "Progress" })).text, /answered/);
+});
+
+test("explain sections expire after 48 hours into one low-priority note, and never hold off the board's reminder", async () => {
+  const context = { agent: { id: "explain", workspaceId: "router" } };
+  const call = (input) => padTool.execute(padTool.input.parse(input), context);
+  await call({ section: "How deploys flow", kind: "explain", ui: `root = ${flowchart}` });
+  const [written] = (await readPad("explain")).sections;
+  const at = Date.parse(written.updatedAt);
+  assert.equal(Date.parse(written.expiresAt), at + EXPLAIN_TTL_HOURS * HOUR);
+  assert.equal(nextReminderAt(await readPad("explain")), null, "an explain-only pad has no stale board");
+
+  await putSection("explain", "router", "Progress", 'root = Text("w")');
+  const boardAt = Date.parse((await readPad("explain")).sections.find((section) => section.name === "Progress").updatedAt);
+  await call({ section: "Another diagram", kind: "explain", ui: `root = ${flowchart}`, keepHours: 2 });
+  assert.equal(nextReminderAt(await readPad("explain")), boardAt + STALE_AFTER_MS, "an explain write does not restart the board's hour");
+  assert.doesNotMatch(padStaleReminder(await readPad("explain"), boardAt + STALE_AFTER_MS), /diagram|deploys/);
+
+  assert.deepEqual(await claimExplainExpiry("explain", at + 2 * HOUR - 1), []);
+  const due = await claimExplainExpiry("explain", at + EXPLAIN_TTL_HOURS * HOUR);
+  assert.deepEqual(due.map((section) => section.name).sort(), ["Another diagram", "How deploys flow"]);
+  assert.deepEqual(await claimExplainExpiry("explain", at + 100 * HOUR), [], "one note per expiry");
+  assert.match(
+    padExplainExpiry(due, at + EXPLAIN_TTL_HOURS * HOUR),
+    /^\[pad\] Low priority: explain sections "How deploys flow" \(written 2d ago\), "Another diagram".*keepHours.*Nothing is deleted for you\.$/,
+  );
+  assert.equal((await readPad("explain")).sections.length, 3, "expiry deletes nothing");
+
+  const kept = await call({ section: "How deploys flow", keepHours: 24 });
+  assert.match(kept.text, /^Kept "How deploys flow" until /);
+  const section = (await readPad("explain")).sections.find((entry) => entry.name === "How deploys flow");
+  assert.equal(section.expiryRemindedAt, undefined);
+  assert.equal(expiredExplains(await readPad("explain"), Date.parse(section.expiresAt) - 1).length, 0, "not due yet, and the other one was already asked about");
+  assert.deepEqual(
+    expiredExplains(await readPad("explain"), Date.parse(section.expiresAt)).map((entry) => entry.name),
+    ["How deploys flow"],
+  );
+  assert.equal((await call({ section: "Progress", keepHours: 5 })).isError, true);
+});
+
+test("app HTML is for explain sections only and skips the ui checks", async () => {
+  const context = { agent: { id: "app", workspaceId: "router" } };
+  const call = (input) => padTool.execute(padTool.input.parse(input), context);
+  const html = "<svg viewBox='0 0 10 10'><circle cx='5' cy='5' r='4'/></svg>";
+  assert.equal((await call({ section: "Ring", kind: "status", format: "app", ui: html })).isError, true);
+  assert.match((await call({ section: "Ring", kind: "explain", format: "app", ui: `\`\`\`app\n${html}\n\`\`\`` })).text, /^Saved "Ring" \(explain\)/);
+  const [section] = (await readPad("app")).sections;
+  assert.equal(section.format, "app");
+  assert.equal(section.ui, html);
+  assert.match((await call({ section: "Ring" })).text, /Kind: explain \(app HTML\)/);
+});
+
+test("a comment reaches the agent prefixed with its section, like a button", () => {
+  assert.equal(padComment("Pick a database", "  Why not SQLite?\n"), "[pad: Pick a database] Why not SQLite?");
 });

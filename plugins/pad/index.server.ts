@@ -2,7 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { loadAgentAudio, loadAgentFile, loadAgentImage, sketchFontDataUrl } from "./server/data-source";
 import { publishPadEvent, startPadEventStream } from "./server/pad-events";
 import { notifyAgent, startStaleReminders } from "./server/pad-reminder";
-import { clearPad, listPads, overrideBinding, readPadSnapshot, removeSection } from "./server/pad-store";
+import { clearPad, listPads, overrideBinding, readPadSnapshot, recordButtonPress, removeSection } from "./server/pad-store";
 import { getsPadTool, isPadToolName, padTool } from "./server/pad-tool";
 import {
   createProjectReader,
@@ -92,8 +92,13 @@ export default function contribute(server: PluginServerContext) {
     return { removed: removed !== null };
   });
   server.handle(padBindRpc, async ({ agentId, sectionId, binding }) => ({ section: await overrideBinding(agentId, sectionId, binding) }));
-  server.handle(padInteractionRpc, (interaction) => {
+  // A press is also kept on the section until the agent rewrites or deletes it,
+  // so the agent's next tool reply names what it has not answered.
+  server.handle(padInteractionRpc, async (interaction) => {
     publishPadEvent(interaction);
+    if (interaction.type === "button.pressed") {
+      await recordButtonPress(interaction.agentId, interaction.sectionId, interaction.buttonLabel, interaction.at).catch((error: unknown) => console.error("pad: could not record a press", error));
+    }
     return {};
   });
 

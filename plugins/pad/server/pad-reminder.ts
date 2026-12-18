@@ -1,6 +1,6 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { nextReminderAt, padStaleReminder } from "../shared/pad";
-import { claimReminder, listPads } from "./pad-store";
+import { expiredExplains, nextReminderAt, padExplainExpiry, padStaleReminder } from "../shared/pad";
+import { claimExplainExpiry, claimReminder, listPads } from "./pad-store";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -11,16 +11,26 @@ const CHECK_MS = 60_000;
  * interrupting it, as pad buttons do. Delivery is best effort: the user's
  * action already happened, so a failed note is logged, not raised.
  */
-export function notifyAgent(paseo: PaseoApi, agentId: string, text: string): Promise<void> {
+export function notifyAgent(paseo: PaseoApi, agentId: string, text: string, activeTurnBehavior: "steer" | "queue" = "steer"): Promise<void> {
   return paseo.agents
     .ref(agentId)
-    .send(text, { activeTurnBehavior: "steer" })
+    .send(text, { activeTurnBehavior })
     .catch((error: unknown) => console.error(`pad: could not notify agent ${agentId}`, error));
 }
 
+async function isLive(api: PaseoApi, agentId: string): Promise<boolean> {
+  const found = await api.agents
+    .ref(agentId)
+    .refresh()
+    .catch(() => null);
+  return found !== null && !found.agent.archivedAt;
+}
+
 /**
- * Reminds an agent once when its pad has gone an hour without a write; the
+ * Reminds an agent once when its board has gone an hour without a write; the
  * next reminder waits for the agent's next write or the snooze it asked for.
+ * Explain sections past their shelf life get one low-priority note each,
+ * queued behind the agent's turn; nothing is deleted for it.
  * Archived and deleted agents are skipped, but still claimed, so each costs
  * one lookup per quiet stretch.
  *
@@ -35,15 +45,16 @@ export function startStaleReminders(): { attach(paseo: PaseoApi): void; stop(): 
   const check = async (api: PaseoApi) => {
     const now = Date.now();
     for (const candidate of await listPads()) {
+      if (expiredExplains(candidate, now).length > 0) {
+        const expired = await claimExplainExpiry(candidate.agentId, now);
+        if (expired.length > 0 && (await isLive(api, candidate.agentId))) {
+          await notifyAgent(api, candidate.agentId, padExplainExpiry(expired, now), "queue");
+        }
+      }
       const due = nextReminderAt(candidate);
       if (due === null || due > now) continue;
       const pad = await claimReminder(candidate.agentId, now);
-      if (!pad) continue;
-      const found = await api.agents
-        .ref(pad.agentId)
-        .refresh()
-        .catch(() => null);
-      if (!found || found.agent.archivedAt) continue;
+      if (!pad || !(await isLive(api, pad.agentId))) continue;
       await notifyAgent(api, pad.agentId, padStaleReminder(pad, now));
     }
   };
