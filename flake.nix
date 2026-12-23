@@ -20,10 +20,10 @@
       # The Paseo release the plugin SDK and the daemon patches are checked
       # against. Bump it together with @getpaseo/plugin in package.json.
       paseo = {
-        version = "0.17.3";
+        version = "0.22.4";
         appImage = {
-          url = "https://github.com/getpaseo/paseo/releases/download/v0.17.3/Paseo-x86_64.AppImage";
-          hash = "sha256-/ExTnr2sVNwP3WMIG4R8hzdpXyyxRzqv7F9df2uEEnY=";
+          url = "https://github.com/getpaseo/paseo/releases/download/v0.22.4/Paseo-x86_64.AppImage";
+          hash = "sha256-Y375H2M6APKGdVVbBoP8ht4nlh7lQU3+vSvfnmdA5j8=";
         };
       };
     in
@@ -90,7 +90,7 @@
               ];
             };
             fetcherVersion = 5;
-            hash = "sha256-wah9I3mAcinDgV2QQWI7u400fmYN4iEZHF+wnYJikF8=";
+            hash = "sha256-VSbEwl6IIu8Tt2mLuHus84k7Dg/yp6W1R4aYYVRY11I=";
           };
           nodeCheck =
             name: script:
