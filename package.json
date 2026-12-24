@@ -1,7 +1,7 @@
 {
   "name": "paseo-plugins",
   "private": true,
-  "description": "Paseo plugins: pad, background-shell, later and gruvbox. Development tooling only; each plugin installs from its own directory.",
+  "description": "Plugins for Paseo and OpenCode. Each plugin installs from its own directory.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -12,6 +12,10 @@
     "typecheck": "node scripts/typecheck.mjs",
     "check": "biome check --error-on-warnings",
     "test:pad": "node --test scripts/test-pad.mjs",
+    "test:permission-router": "node --test scripts/tests/router.test.ts",
+    "test:permission-classifier": "node --test scripts/tests/classifier.test.mjs",
+    "check:permission-l1": "node scripts/sync-permission-l1.mjs --check",
+    "sync:permission-l1": "node scripts/sync-permission-l1.mjs",
     "test:daemon-patches": "node scripts/test-daemon-patches.mjs"
   },
   "devDependencies": {

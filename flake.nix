@@ -1,5 +1,5 @@
 {
-  description = "Paseo plugins: pad, background-shell, later and gruvbox";
+  description = "Paseo plugins and the OpenCode permission classifier";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -34,7 +34,7 @@
       Bump both together, then regenerate pnpm-lock.yaml and the pnpmDeps hash.
     '';
     {
-      # Each plugin as the directory Paseo installs, for Nix-managed setups.
+      # Plugin directories for Nix-managed installations.
       packages = forAllSystems (
         pkgs:
         lib.genAttrs (builtins.attrNames (builtins.readDir ./plugins)) (
@@ -43,6 +43,11 @@
             cp -r ${./plugins + "/${name}"} $out
           ''
         )
+        // {
+          opencode-permission-classifier = pkgs.runCommand "opencode-permission-classifier" { } ''
+            cp -r ${./opencode-plugins/permission-classifier} $out
+          '';
+        }
       );
 
       devShells = forAllSystems (pkgs: {
@@ -72,6 +77,7 @@
               ./pnpm-workspace.yaml
               ./tsconfig.base.json
               ./plugins
+              ./opencode-plugins
               ./scripts
               ./daemon-patches
             ];
@@ -124,6 +130,13 @@
         {
           typecheck = nodeCheck "typecheck" "node scripts/typecheck.mjs";
           pad-tests = nodeCheck "pad-tests" "node --test scripts/test-pad.mjs";
+          permission-router-tests = nodeCheck "permission-router-tests" "pnpm run test:permission-router";
+          permission-classifier-tests =
+            (nodeCheck "permission-classifier-tests" "pnpm run test:permission-classifier").overrideAttrs
+              (old: {
+                nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.gitMinimal ];
+              });
+          permission-l1-vendored = nodeCheck "permission-l1-vendored" "pnpm run check:permission-l1";
 
           # The pad's copy of genui is genui's own files, unedited, at the
           # commit vendor.json names: pad code goes in pad-* files instead.

@@ -10,8 +10,10 @@ Read the [plugin reference](https://paseo.sh/docs/plugins/reference.md) before c
 | --- | --- |
 | `plugins/<name>/` | `paseo-plugin.json`, `OVERVIEW.md`, `index.client.*` / `index.server.ts`, and `client/`, `server/`, `shared/`; nothing else that is code |
 | `plugins/pad/` | the pad's own files are `index.*`, `*/pad-*` and `shared/pad.ts`; every other file under `client/`, `server/`, `shared/` and `assets/` is genui's, listed in `vendor.json` |
+| `plugins/permission-router/server/l1/` | TypeScript declarations and copies of the classifier's three L1 modules |
+| `opencode-plugins/permission-classifier/` | Installable OpenCode server plugin and source of truth for L1 and the default runtime policy |
 | `daemon-patches/<name>/` | `patch.cjs` and its regression `patch.test.mjs`; see [daemon-patches/README.md](daemon-patches/README.md) |
-| `scripts/` | repository tooling: typecheck, genui vendoring, daemon patch test |
+| `scripts/` | Typechecks, regression tests, and scripts for syncing plugin files |
 
 ## Rules
 
@@ -26,6 +28,7 @@ Read the [plugin reference](https://paseo.sh/docs/plugins/reference.md) before c
   Install instructions live in `README.md`.
 - Client code uses React Native primitives and `theme.colors` only, so it works on desktop, web and mobile.
 - A daemon patch exists only because Paseo lacks the capability; each one names the plugin that needs it and goes once Paseo ships an equivalent.
+- Edit the classifier's L1 files and default policy at their source, then run `pnpm run sync:permission-l1` to update the router's committed copies.
 
 ## Bumping Paseo
 

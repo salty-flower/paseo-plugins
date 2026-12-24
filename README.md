@@ -1,6 +1,6 @@
 # Paseo plugins
 
-Four plugins for [Paseo](https://paseo.sh).
+Five plugins for [Paseo](https://paseo.sh) and a companion plugin for OpenCode.
 
 | Plugin | What it does | Needs |
 | --- | --- | --- |
@@ -8,6 +8,8 @@ Four plugins for [Paseo](https://paseo.sh).
 | [background-shell](plugins/background-shell/OVERVIEW.md) | Ctrl+B for Paseo: the shell commands a Claude or OpenCode turn waits on move to the background and keep running | Paseo 0.17 and a [patched daemon](#background-shell-needs-a-patched-daemon) |
 | [later](plugins/later/OVERVIEW.md) | `/later 10m <prompt>` or `/later 14:30 <prompt>` sends a prompt to the agent at a set time | Paseo 0.16 |
 | [gruvbox](plugins/gruvbox/OVERVIEW.md) | Gruvbox Light, Gruvbox Dark, and Gruvbox System, which follows the device's appearance | Paseo 0.10 |
+| [permission-router](plugins/permission-router/OVERVIEW.md) | Routes OpenCode and Antigravity permissions through automated and human review with approval memory per workspace | Paseo 0.22.4 and the [classifier](opencode-plugins/permission-classifier/README.md) for OpenCode |
+| [OpenCode permission classifier](opencode-plugins/permission-classifier/README.md) | Checks tool requests against a deterministic policy and sends review requests to the Paseo router | OpenCode 2 |
 
 ## Install
 
@@ -19,12 +21,15 @@ paseo plugin add git:salty-flower/paseo-plugins:plugins/pad
 paseo plugin add git:salty-flower/paseo-plugins:plugins/background-shell
 paseo plugin add git:salty-flower/paseo-plugins:plugins/later
 paseo plugin add git:salty-flower/paseo-plugins:plugins/gruvbox
+paseo plugin add git:salty-flower/paseo-plugins:plugins/permission-router
 ```
 
 None of them has a build step.
 `paseo plugin update <id>` moves an installed plugin to the latest commit.
 
 With Nix, the flake exposes each plugin directory as `packages.<system>.<plugin>`.
+For OpenCode, follow the [classifier setup](opencode-plugins/permission-classifier/README.md).
+Its Nix package is `packages.<system>.opencode-permission-classifier`.
 
 ## Background shell needs a patched daemon
 
@@ -111,7 +116,9 @@ pnpm install --frozen-lockfile --ignore-scripts
 prek install         # biome, typecheck and lint on every commit
 pnpm run typecheck
 pnpm run test:pad
-nix flake check      # typecheck, the pad's genui copy, the daemon patches
+pnpm run test:permission-router
+pnpm run test:permission-classifier
+nix flake check      # typecheck, tests, vendored files, and daemon patches on x86_64 Linux
 ```
 
 Conventions for contributors and coding agents are in [AGENTS.md](AGENTS.md).

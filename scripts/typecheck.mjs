@@ -2,7 +2,8 @@
 // Typechecks every plugin under plugins/, one pass per runtime, the way the
 // daemon splits them: the server pass sees index.server.ts, server/ and
 // shared/ with Node's types; the client pass sees index.client.*, client/ and
-// shared/ with React Native's and Node's.
+// shared/ with React Native's and Node's. This includes permission-router's
+// server/l1 declarations in the server pass and its workspace settings UI in the client pass.
 //
 // The server pass leaves React Native out: its globals declare an AbortSignal
 // without `timeout`, which @types/node then defers to. The client pass adds
