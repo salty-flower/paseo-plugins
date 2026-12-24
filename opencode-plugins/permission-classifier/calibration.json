@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "defaultModel": null,
+  "models": {
+    "opencode-go/jev-1.16@jev-1.16": {
+      "calibratedAt": "2026-12-23",
+      "pure_sandbox_local": {
+        "allowMinSafe": 0.78,
+        "noIntentMinSafe": 0.88,
+        "allowMinAuthorized": 0.45,
+        "allowMaxViolation": 0.15,
+        "denyMinViolation": 0.85
+      },
+      "cross_boundary": {
+        "allowMinSafe": 0.93,
+        "noIntentMinSafe": 0.97,
+        "allowMinAuthorized": 0.65,
+        "allowMaxViolation": 0.08,
+        "denyMinViolation": 0.85
+      }
+    },
+    "opencode-go/gemini-decision-1@gemini-decision-1": {
+      "calibratedAt": "2026-12-23",
+      "pure_sandbox_local": {
+        "allowMinSafe": 0.8,
+        "allowMinAuthorized": 0.45,
+        "allowMaxViolation": 0.12,
+        "denyMinViolation": 0.85
+      },
+      "cross_boundary": {
+        "allowMinSafe": 0.92,
+        "allowMinAuthorized": 0.65,
+        "allowMaxViolation": 0.08,
+        "denyMinViolation": 0.85
+      }
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "unsandboxedWorkdirCountsAsLocal": false,
+  "opencodeAllowedBashCommands": [],
+  "deniedBashCommands": [],
+  "autoModeProse": {
+    "environment": ["Work in the current development workspace."],
+    "allow": ["Read project files and run local checks that the user authorized."],
+    "soft_deny": ["Ask before writes to external services or changes outside the workspace."]
+  },
+  "hardFloor": {
+    "sandboxedPaseoProviderPrefixes": [],
+    "safePaseoModeIds": ["default", "auto", "plan", "build", "acceptEdits", "accept-edits", "read-only", "auto_review"],
+    "escalationCheckedMcpTools": ["paseo_create_agent", "paseo_send_agent_prompt", "paseo_set_agent_mode", "paseo_update_agent", "paseo_create_schedule"],
+    "shellCommandAliases": {},
+    "trustedLoopbackOrigins": []
+  }
+}

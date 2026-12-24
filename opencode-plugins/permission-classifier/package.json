@@ -1,0 +1,6 @@
+{
+  "name": "paseo-permission-classifier",
+  "private": true,
+  "type": "module",
+  "exports": "./server.js"
+}
