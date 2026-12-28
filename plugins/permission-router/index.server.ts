@@ -9,7 +9,16 @@ import { L3_APPROVER_ROLE_META_KEY, L3_APPROVER_ROLE_VALUE, PermissionRouterEngi
 import { WorkspaceApprovalMemory } from "./server/memory";
 import { parseRouteMetadata } from "./server/route-meta";
 import { SONNET_SYSTEM_PROMPT } from "./server/sonnet-prompt";
-import { clearWorkspaceMemoryRpc, getAgentPendingRpc, getWorkspaceStatusRpc, listApproverModelsRpc, listWorkspaceMemoryRpc, setApproverSettingRpc, subscribeRouterState } from "./shared/router";
+import {
+  clearWorkspaceMemoryRpc,
+  getAgentPendingRpc,
+  getApproverSettingsRpc,
+  getWorkspaceStatusRpc,
+  listApproverModelsRpc,
+  listWorkspaceMemoryRpc,
+  setApproverSettingRpc,
+  subscribeRouterState,
+} from "./shared/router";
 
 const SAFE_AGENT_ID = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -245,6 +254,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(getWorkspaceStatusRpc, async ({ workspaceId }) => engine.getWorkspaceStatus(workspaceId));
+  server.handle(getApproverSettingsRpc, async () => engine.getApproverSettings());
   server.handle(listApproverModelsRpc, async (_, { paseo }) => ({ models: await listApproverModels(paseo.providers) }));
   server.handle(setApproverSettingRpc, async (change, { paseo }) => {
     if (change.kind !== "enabled" && change.model !== null) await validateApproverModel(change.model, paseo.providers);

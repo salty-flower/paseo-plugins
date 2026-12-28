@@ -15,6 +15,7 @@ import {
   subscribeRouterState,
   type WorkspaceRouterStatus,
 } from "../shared/router";
+import { PermissionRouterSettingsScreen } from "./settings-ui";
 
 function stateTone(state: RouteState): "info" | "warning" | "danger" {
   if (state === "pending_l3") return "info";
@@ -151,7 +152,7 @@ function WorkspaceMemoryPanel({ workspaceId, theme, layout }: PluginWorkspacePan
     mutationFn: (change: ApproverSettingChange) => saveSetting(change),
     onSuccess: async () => {
       setPicker(null);
-      await queryClient.invalidateQueries({ queryKey: ["permission-router", "workspace"] });
+      await Promise.all([queryClient.invalidateQueries({ queryKey: ["permission-router", "workspace"] }), queryClient.invalidateQueries({ queryKey: ["permission-router", "approver-settings"] })]);
     },
   });
   const listMemory = useRpc(listWorkspaceMemoryRpc);
@@ -280,6 +281,22 @@ function WorkspaceMemoryPanel({ workspaceId, theme, layout }: PluginWorkspacePan
 }
 
 export function contributePermissionRouterUi(client: PluginClientContext) {
+  const stopSettings = client.addSettingsScreen({
+    id: "approver",
+    title: "Permission router",
+    icon: "ShieldCheck",
+    Component: PermissionRouterSettingsScreen,
+  });
+  const stopSettingsCommand = client.addCommandCenterItem({
+    id: "open-permission-router-settings",
+    title: "Permission router settings",
+    icon: "ShieldCheck",
+    keywords: ["approver", "model", "l3", "permissions"],
+    context: "global",
+    onSelect({ openSettings }) {
+      openSettings("approver");
+    },
+  });
   const stopBadge = client.addWorkspaceRowBadgeItem({
     id: "permission-router-badge",
     title: "Permission router status",
@@ -313,5 +330,7 @@ export function contributePermissionRouterUi(client: PluginClientContext) {
     stopCommand();
     stopPanel();
     stopBadge();
+    stopSettingsCommand();
+    stopSettings();
   };
 }

@@ -28,10 +28,9 @@ Keep the router and classifier versions together so they use the same permission
 Set an attended mode as the provider default, and use attended modes on existing agents.
 The creation hook drops unattended mode selections so the provider default applies.
 
-Open **Approval memory** from the workspace Command Center to see the effective L3 state and model.
-Use **Workspace model** to select a workspace override or return to the global default.
-Use **Global default model** to change the model used by workspaces without an override.
-The picker gets available models from Paseo and currently supports the native Claude provider with Claude Code `plan` mode and system-prompt append.
+Open **Settings → Plugins → Permission router** (or run **Permission router settings** in Command Center) to change the global default L3 model or configure L3 enablement and model overrides per workspace.
+You can also open **Approval memory** from the workspace Command Center to see the effective L3 state and model or clear saved approvals for that workspace.
+The model picker reads available models from Paseo across sandboxed Claude providers (`claude` and sandboxed `claude-*` variants, excluding `*-unsandboxed`) that support Claude Code `plan` mode and system-prompt append.
 The initial default is `claude/claude-sonnet-5-5`.
 Claude Code and provider credentials are needed for automated L3 review.
 

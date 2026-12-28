@@ -17,7 +17,7 @@ const hook = registerHooks({
   },
 });
 const { buildAgyRoute, isAntigravityProvider, pickOnceActions } = await import("../../plugins/permission-router/server/agy-route.ts");
-const { ApproverSettingsStore, listApproverModels, validateApproverModel } = await import("../../plugins/permission-router/server/approver-settings.ts");
+const { ApproverSettingsStore, listApproverModels, readOnlyApproverMode, validateApproverModel } = await import("../../plugins/permission-router/server/approver-settings.ts");
 const { isOpenCodeProvider, requireAttendedConfig } = await import("../../plugins/permission-router/server/attended-only.ts");
 const { extractAuthorizationMessages, WorkerAuthorizationTracker } = await import("../../plugins/permission-router/server/authorization-context.ts");
 const { PermissionRouterEngine } = await import("../../plugins/permission-router/server/l3-lifecycle.ts");
@@ -1657,3 +1657,135 @@ for (const { label, policy, l2Source, expectedReply } of [
     );
   });
 }
+
+test("sandboxed Claude variants are discovered for L3 approvers while unsandboxed and non-Claude providers are rejected", async () => {
+  assert.equal(readOnlyApproverMode("claude"), "plan");
+  assert.equal(readOnlyApproverMode("claude-mix"), "plan");
+  assert.equal(readOnlyApproverMode("claude-unsandboxed"), null);
+  assert.equal(readOnlyApproverMode("claude-mix-unsandboxed"), null);
+  assert.equal(readOnlyApproverMode("codex"), null);
+  assert.equal(readOnlyApproverMode("opencode"), null);
+
+  const providers = {
+    async snapshot() {
+      return {
+        requestId: "req_snap",
+        entries: [
+          {
+            provider: "claude-mix",
+            label: "Claude · mix",
+            enabled: true,
+            status: "available" as const,
+            modes: [{ id: "plan", label: "Plan Mode" }],
+            models: [
+              { provider: "claude-mix", id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
+              { provider: "claude-mix", id: "opencode-go/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" },
+            ],
+          },
+          {
+            provider: "claude-mix-unsandboxed",
+            label: "Claude · mix (unsandboxed)",
+            enabled: true,
+            status: "available" as const,
+            modes: [{ id: "plan", label: "Plan Mode" }],
+            models: [{ provider: "claude-mix-unsandboxed", id: "gpt-6.2-sol", label: "GPT-6.2 Sol" }],
+          },
+          {
+            provider: "claude",
+            label: "Claude",
+            enabled: true,
+            status: "available" as const,
+            modes: [{ id: "plan", label: "Plan Mode" }],
+            models: [{ provider: "claude", id: "claude-sonnet-5-5", label: "Sonnet 5.5" }],
+          },
+          {
+            provider: "claude-disabled",
+            label: "Claude · disabled",
+            enabled: false,
+            status: "unavailable" as const,
+            modes: [{ id: "plan", label: "Plan Mode" }],
+            models: [{ provider: "claude-disabled", id: "x", label: "X" }],
+          },
+          {
+            provider: "codex",
+            label: "Codex",
+            enabled: true,
+            status: "available" as const,
+            modes: [{ id: "auto", label: "Auto" }],
+            models: [{ provider: "codex", id: "gpt-6.2-sol", label: "Sol" }],
+          },
+        ],
+      };
+    },
+    async listModels() {
+      return { provider: "claude", fetchedAt: "", requestId: "", models: [] };
+    },
+    async listModes() {
+      return { provider: "claude", fetchedAt: "", requestId: "", modes: [] };
+    },
+  };
+
+  assert.deepEqual(await listApproverModels(providers), [
+    { id: "claude/claude-sonnet-5-5", label: "Sonnet 5.5" },
+    { id: "claude-mix/gpt-6.2-sol", label: "Claude · mix · GPT-6.2 Sol" },
+    { id: "claude-mix/opencode-go/deepseek-v4.1-flash", label: "Claude · mix · DeepSeek V4.1 Flash" },
+  ]);
+  await validateApproverModel("claude-mix/gpt-6.2-sol", providers);
+  await validateApproverModel("claude-mix/opencode-go/deepseek-v4.1-flash", providers);
+  await assert.rejects(validateApproverModel("claude-mix-unsandboxed/gpt-6.2-sol", providers), /read-only/);
+  await assert.rejects(validateApproverModel("claude-disabled/x", providers), /read-only/);
+  await assert.rejects(validateApproverModel("codex/gpt-6.2-sol", providers), /read-only/);
+});
+
+test("ApproverSettingsStore.getSnapshot and PermissionRouterEngine.getApproverSettings expose global and workspace state", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "router-settings-snapshot-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = path.join(dir, "settings.json");
+  const settings = new ApproverSettingsStore(settingsPath);
+  const engine = new PermissionRouterEngine({
+    memory: new WorkspaceApprovalMemory(path.join(dir, "memory.json")),
+    approverSettings: settings,
+    host: {
+      async respondToPermission() {},
+      async getTimelinePage() {
+        return { entries: [] };
+      },
+      async spawnWorkspaceL3Approver() {
+        return "approver-1";
+      },
+      async sendToL3Approver() {},
+      async archiveAgent() {},
+    },
+  });
+  t.after(() => engine.dispose());
+
+  assert.deepEqual(engine.getApproverSettings(), {
+    readable: true,
+    defaultModel: "claude/claude-sonnet-5-5",
+    workspaces: [],
+  });
+
+  engine.updateApproverSettings({ kind: "defaultModel", model: "claude-mix/gpt-6.2-sol" });
+  engine.updateApproverSettings({ kind: "enabled", workspaceId: "wks_1", enabled: false });
+  engine.updateApproverSettings({ kind: "workspaceModel", workspaceId: "wks_2", model: "claude/claude-opus-5-6" });
+
+  assert.deepEqual(engine.getApproverSettings(), {
+    readable: true,
+    defaultModel: "claude-mix/gpt-6.2-sol",
+    workspaces: [
+      { id: "wks_1", enabled: false, model: null },
+      { id: "wks_2", enabled: true, model: "claude/claude-opus-5-6" },
+    ],
+  });
+
+  // Clearing an override back to defaults drops the redundant workspace entry.
+  engine.updateApproverSettings({ kind: "workspaceModel", workspaceId: "wks_2", model: null });
+  assert.deepEqual(engine.getApproverSettings().workspaces, [{ id: "wks_1", enabled: false, model: null }]);
+
+  // Corrupt settings.json reports readable: false and refuses writes.
+  const corruptPath = path.join(dir, "corrupt.json");
+  writeFileSync(corruptPath, "{not-json", "utf8");
+  const corrupt = new ApproverSettingsStore(corruptPath);
+  assert.equal(corrupt.getSnapshot().readable, false);
+  assert.throws(() => corrupt.update({ kind: "defaultModel", model: "claude/claude-sonnet-5-5" }), /Repair/);
+});

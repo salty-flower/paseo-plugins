@@ -5,7 +5,7 @@
 // hits), independent agent->workspace health lookup, 45s L3 cap, 120s unattended L4 fail-closed
 // deny, and pre-execution SHA-256 hash re-verification.
 
-import type { ApproverSettingChange, RouteState, WorkspaceRouterStatus } from "../shared/router";
+import type { ApproverSettingChange, GlobalApproverSettings, RouteState, WorkspaceRouterStatus } from "../shared/router";
 import { ApproverSettingsStore } from "./approver-settings";
 import { type TimelineCursor, WorkerAuthorizationTracker } from "./authorization-context";
 import { RUNTIME_POLICY } from "./compiled-policy";
@@ -228,6 +228,10 @@ export class PermissionRouterEngine {
       lastDegradationReason: ws?.lastDegradationReason ?? null,
       pending,
     };
+  }
+
+  getApproverSettings(): GlobalApproverSettings {
+    return this.approverSettings.getSnapshot();
   }
 
   updateApproverSettings(change: ApproverSettingChange): void {

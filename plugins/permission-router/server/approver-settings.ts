@@ -2,23 +2,97 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import type { ApproverSettingChange, ApproverSettings } from "../shared/router";
+import type { ApproverSettingChange, ApproverSettings, GlobalApproverSettings } from "../shared/router";
 import { defaultMemoryStorePath, writePrivateState } from "./memory";
 
 const DEFAULT_MODEL = "claude/claude-sonnet-5-5";
-type ModelCatalog = Pick<PluginHandlerContext["paseo"]["providers"], "listModels" | "listModes">;
+type ModelCatalog = Pick<PluginHandlerContext["paseo"]["providers"], "listModels" | "listModes"> & Partial<Pick<PluginHandlerContext["paseo"]["providers"], "snapshot">>;
 
-// Paseo's native Claude provider appends system instructions and supports Claude Code plan mode.
+// Paseo's native Claude provider and its sandboxed variants (`extends: "claude"`, excluding
+// `*-unsandboxed`) append system instructions and support Claude Code plan mode.
 export function readOnlyApproverMode(provider: string): string | null {
-  return provider === "claude" ? "plan" : null;
+  if (provider === "claude") return "plan";
+  if (provider.startsWith("claude-") && !provider.includes("unsandboxed")) return "plan";
+  return null;
 }
 
-export async function listApproverModels(providers: ModelCatalog) {
-  const [catalog, modes] = await Promise.all([providers.listModels("claude"), providers.listModes("claude")]);
-  const mode = readOnlyApproverMode("claude");
-  if (catalog.error || modes.error) throw new Error(catalog.error || modes.error || "Could not load approver models.");
-  if (!modes.modes?.some(({ id }) => id === mode)) return [];
-  return (catalog.models ?? []).filter((model) => model.provider === "claude" && model.id && model.isSelectable !== false).map((model) => ({ id: `claude/${model.id}`, label: model.label }));
+interface ProviderModelOption {
+  id: string;
+  label: string;
+}
+
+interface ProviderCandidate {
+  provider: string;
+  label?: string;
+  models?: ReadonlyArray<{ provider: string; id: string; label: string; isSelectable?: boolean }>;
+  modes?: ReadonlyArray<{ id: string }>;
+}
+
+async function listModelsForProvider(providers: ModelCatalog, candidate: ProviderCandidate, strict: boolean): Promise<ProviderModelOption[]> {
+  const mode = readOnlyApproverMode(candidate.provider);
+  if (!mode) return [];
+
+  let modes = candidate.modes;
+  if (!modes || modes.length === 0) {
+    const result = await providers.listModes(candidate.provider);
+    if (result.error) {
+      if (strict) throw new Error(result.error || "Could not load approver models.");
+      return [];
+    }
+    modes = result.modes ?? [];
+  }
+  if (!modes.some(({ id }) => id === mode)) return [];
+
+  let models = candidate.models;
+  if (!models || models.length === 0) {
+    const catalog = await providers.listModels(candidate.provider);
+    if (catalog.error) {
+      if (strict) throw new Error(catalog.error || "Could not load approver models.");
+      return [];
+    }
+    models = catalog.models ?? [];
+  }
+
+  const prefix = candidate.provider === "claude" ? null : candidate.label || candidate.provider;
+  return models
+    .filter((model) => model.provider === candidate.provider && model.id && model.isSelectable !== false)
+    .map((model) => ({
+      id: `${candidate.provider}/${model.id}`,
+      label: prefix ? `${prefix} · ${model.label}` : model.label,
+    }));
+}
+
+export async function listApproverModels(providers: ModelCatalog): Promise<ProviderModelOption[]> {
+  if (typeof providers.snapshot !== "function") {
+    return listModelsForProvider(providers, { provider: "claude" }, true);
+  }
+
+  let candidates: ProviderCandidate[] = [];
+  try {
+    const snap = await providers.snapshot();
+    candidates = snap.entries
+      .filter((entry) => entry.enabled !== false && readOnlyApproverMode(entry.provider) !== null)
+      .sort((a, b) => (a.provider === "claude" ? -1 : b.provider === "claude" ? 1 : 0));
+  } catch {
+    // Fall back to the default native Claude provider if snapshot discovery is temporarily unavailable.
+  }
+
+  if (candidates.length === 0) {
+    return listModelsForProvider(providers, { provider: "claude" }, true);
+  }
+
+  const strict = candidates.length === 1;
+  const groups = await Promise.all(candidates.map((candidate) => listModelsForProvider(providers, candidate, strict)));
+  const seen = new Set<string>();
+  const combined: ProviderModelOption[] = [];
+  for (const group of groups) {
+    for (const option of group) {
+      if (seen.has(option.id)) continue;
+      seen.add(option.id);
+      combined.push(option);
+    }
+  }
+  return combined;
 }
 
 export async function validateApproverModel(model: string, providers: ModelCatalog): Promise<void> {
@@ -68,6 +142,14 @@ export class ApproverSettingsStore {
       enabled: this.readable && (workspace?.enabled ?? true),
       defaultModel: this.state.defaultModel ?? DEFAULT_MODEL,
       workspaceModel: workspace?.model ?? null,
+    };
+  }
+
+  getSnapshot(): GlobalApproverSettings {
+    return {
+      readable: this.readable,
+      defaultModel: this.state.defaultModel ?? DEFAULT_MODEL,
+      workspaces: this.state.workspaces.map((entry) => ({ ...entry })),
     };
   }
 

@@ -28,6 +28,20 @@ export const ApproverSettingsSchema = z.object({
 });
 export type ApproverSettings = z.infer<typeof ApproverSettingsSchema>;
 
+export const StoredWorkspaceApproverSchema = z.object({
+  id: z.string(),
+  enabled: z.boolean(),
+  model: z.string().nullable(),
+});
+export type StoredWorkspaceApprover = z.infer<typeof StoredWorkspaceApproverSchema>;
+
+export const GlobalApproverSettingsSchema = z.object({
+  readable: z.boolean(),
+  defaultModel: z.string(),
+  workspaces: z.array(StoredWorkspaceApproverSchema),
+});
+export type GlobalApproverSettings = z.infer<typeof GlobalApproverSettingsSchema>;
+
 const workspaceId = z.string().min(1).max(1024);
 const model = z.string().min(1).max(512);
 const ApproverSettingChangeSchema = z.discriminatedUnion("kind", [
@@ -89,6 +103,12 @@ export const clearWorkspaceMemoryRpc = defineRpc({
   name: "permission-router.clear-memory",
   input: z.object({ workspaceId: z.string() }),
   output: z.object({ removed: z.number() }),
+});
+
+export const getApproverSettingsRpc = defineRpc({
+  name: "permission-router.approver-settings",
+  input: z.object({}),
+  output: GlobalApproverSettingsSchema,
 });
 
 export const listApproverModelsRpc = defineRpc({
