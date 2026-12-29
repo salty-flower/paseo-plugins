@@ -1,6 +1,7 @@
 {
   "version": 1,
   "unsandboxedWorkdirCountsAsLocal": false,
+  "trustedClaudeApproverProviders": [],
   "opencodeAllowedBashCommands": [],
   "deniedBashCommands": [],
   "autoModeProse": {

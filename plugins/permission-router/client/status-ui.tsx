@@ -40,11 +40,11 @@ function stateLabel(state: RouteState): string {
   }
 }
 
-function RouterWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
+function RouterWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemProps) {
   const queryClient = useQueryClient();
   const fetchStatus = useRpc(getWorkspaceStatusRpc);
   const { data } = useQuery({
-    queryKey: ["permission-router", "workspace", workspaceId],
+    queryKey: ["permission-router", host.id, "workspace", workspaceId],
     queryFn: () => fetchStatus({ workspaceId }),
     staleTime: 4_000,
     // Periodic 5s resync ensures 5-second observability even if the subscription stream drops.
@@ -52,7 +52,7 @@ function RouterWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps)
   });
 
   useSubscription(subscribeRouterState, { workspaceId }, (event: { workspaceId: string; status: WorkspaceRouterStatus }) => {
-    queryClient.setQueryData(["permission-router", "workspace", workspaceId], event.status);
+    queryClient.setQueryData(["permission-router", host.id, "workspace", workspaceId], event.status);
   });
 
   if (!data) return null;
@@ -69,10 +69,10 @@ function RouterWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps)
   return null;
 }
 
-function RouterChatFooter({ agentId, theme }: PluginChatFooterItemProps) {
+function RouterChatFooter({ agentId, host, theme }: PluginChatFooterItemProps) {
   const fetchPending = useRpc(getAgentPendingRpc);
   const { data } = useQuery({
-    queryKey: ["permission-router", "agent", agentId],
+    queryKey: ["permission-router", host.id, "agent", agentId],
     queryFn: () => fetchPending({ agentId }),
     refetchInterval: 3_000,
   });
@@ -131,20 +131,20 @@ function RouterChatFooter({ agentId, theme }: PluginChatFooterItemProps) {
   );
 }
 
-function WorkspaceMemoryPanel({ workspaceId, theme, layout }: PluginWorkspacePanelProps) {
+function WorkspaceMemoryPanel({ workspaceId, host, theme, layout }: PluginWorkspacePanelProps) {
   const queryClient = useQueryClient();
   const fetchStatus = useRpc(getWorkspaceStatusRpc);
   const fetchModels = useRpc(listApproverModelsRpc);
   const saveSetting = useRpc(setApproverSettingRpc);
   const [picker, setPicker] = useState<"workspaceModel" | "defaultModel" | null>(null);
-  const statusKey = ["permission-router", "workspace", workspaceId];
+  const statusKey = ["permission-router", host.id, "workspace", workspaceId];
   const { data: status, error: statusError } = useQuery({
     queryKey: statusKey,
     queryFn: () => fetchStatus({ workspaceId }),
     refetchInterval: 5_000,
   });
   const models = useQuery({
-    queryKey: ["permission-router", "approver-models", workspaceId],
+    queryKey: ["permission-router", host.id, "approver-models", workspaceId],
     queryFn: () => fetchModels({}),
     enabled: picker !== null,
   });
@@ -152,20 +152,23 @@ function WorkspaceMemoryPanel({ workspaceId, theme, layout }: PluginWorkspacePan
     mutationFn: (change: ApproverSettingChange) => saveSetting(change),
     onSuccess: async () => {
       setPicker(null);
-      await Promise.all([queryClient.invalidateQueries({ queryKey: ["permission-router", "workspace"] }), queryClient.invalidateQueries({ queryKey: ["permission-router", "approver-settings"] })]);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["permission-router", host.id, "workspace"] }),
+        queryClient.invalidateQueries({ queryKey: ["permission-router", host.id, "approver-settings"] }),
+      ]);
     },
   });
   const listMemory = useRpc(listWorkspaceMemoryRpc);
   const clearMemory = useRpc(clearWorkspaceMemoryRpc);
   const { data } = useQuery({
-    queryKey: ["permission-router", "memory", workspaceId],
+    queryKey: ["permission-router", host.id, "memory", workspaceId],
     queryFn: () => listMemory({ workspaceId }),
   });
   const clearMutation = useMutation({
     mutationFn: () => clearMemory({ workspaceId }),
     onSuccess: () => {
       void queryClient.invalidateQueries({
-        queryKey: ["permission-router", "memory", workspaceId],
+        queryKey: ["permission-router", host.id, "memory", workspaceId],
       });
     },
   });

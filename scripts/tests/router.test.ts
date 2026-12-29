@@ -1658,13 +1658,20 @@ for (const { label, policy, l2Source, expectedReply } of [
   });
 }
 
-test("sandboxed Claude variants are discovered for L3 approvers while unsandboxed and non-Claude providers are rejected", async () => {
+test("only native claude and explicitly allowlisted sandboxed Claude providers are accepted for L3 approvers", async () => {
+  // Default bundled policy allows only native `claude`; misleading names like `claude-proxy` are rejected.
   assert.equal(readOnlyApproverMode("claude"), "plan");
-  assert.equal(readOnlyApproverMode("claude-mix"), "plan");
+  assert.equal(readOnlyApproverMode("claude-proxy"), null);
+  assert.equal(readOnlyApproverMode("claude-mix"), null);
   assert.equal(readOnlyApproverMode("claude-unsandboxed"), null);
-  assert.equal(readOnlyApproverMode("claude-mix-unsandboxed"), null);
   assert.equal(readOnlyApproverMode("codex"), null);
-  assert.equal(readOnlyApproverMode("opencode"), null);
+
+  // Explicit policy allowlist admits named sandboxed Claude variants, while still rejecting `*-unsandboxed`.
+  const policy = { trustedClaudeApproverProviders: ["claude-mix", "claude-mix-unsandboxed", "claude-disabled"] };
+  assert.equal(readOnlyApproverMode("claude", policy), "plan");
+  assert.equal(readOnlyApproverMode("claude-mix", policy), "plan");
+  assert.equal(readOnlyApproverMode("claude-proxy", policy), null);
+  assert.equal(readOnlyApproverMode("claude-mix-unsandboxed", policy), null);
 
   const providers = {
     async snapshot() {
@@ -1681,6 +1688,14 @@ test("sandboxed Claude variants are discovered for L3 approvers while unsandboxe
               { provider: "claude-mix", id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
               { provider: "claude-mix", id: "opencode-go/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" },
             ],
+          },
+          {
+            provider: "claude-proxy",
+            label: "Misleading Non-Claude Proxy",
+            enabled: true,
+            status: "available" as const,
+            modes: [{ id: "plan", label: "Plan Mode" }],
+            models: [{ provider: "claude-proxy", id: "untrusted", label: "Untrusted" }],
           },
           {
             provider: "claude-mix-unsandboxed",
@@ -1725,16 +1740,64 @@ test("sandboxed Claude variants are discovered for L3 approvers while unsandboxe
     },
   };
 
-  assert.deepEqual(await listApproverModels(providers), [
+  assert.deepEqual(await listApproverModels(providers, policy), [
     { id: "claude/claude-sonnet-5-5", label: "Sonnet 5.5" },
     { id: "claude-mix/gpt-6.2-sol", label: "Claude · mix · GPT-6.2 Sol" },
     { id: "claude-mix/opencode-go/deepseek-v4.1-flash", label: "Claude · mix · DeepSeek V4.1 Flash" },
   ]);
-  await validateApproverModel("claude-mix/gpt-6.2-sol", providers);
-  await validateApproverModel("claude-mix/opencode-go/deepseek-v4.1-flash", providers);
-  await assert.rejects(validateApproverModel("claude-mix-unsandboxed/gpt-6.2-sol", providers), /read-only/);
-  await assert.rejects(validateApproverModel("claude-disabled/x", providers), /read-only/);
-  await assert.rejects(validateApproverModel("codex/gpt-6.2-sol", providers), /read-only/);
+  await validateApproverModel("claude-mix/gpt-6.2-sol", providers, policy);
+  await validateApproverModel("claude-mix/opencode-go/deepseek-v4.1-flash", providers, policy);
+  await assert.rejects(validateApproverModel("claude-proxy/untrusted", providers, policy), /read-only/);
+  await assert.rejects(validateApproverModel("claude-mix-unsandboxed/gpt-6.2-sol", providers, policy), /read-only/);
+  await assert.rejects(validateApproverModel("claude-disabled/x", providers, policy), /read-only/);
+  await assert.rejects(validateApproverModel("codex/gpt-6.2-sol", providers, policy), /read-only/);
+
+  // A successful snapshot whose only trusted Claude providers are disabled must return [] (never fall back to listModels).
+  const disabledOnly = {
+    async snapshot() {
+      return {
+        requestId: "req_disabled",
+        entries: [{ provider: "claude", label: "Claude", enabled: false, status: "unavailable" as const }],
+      };
+    },
+    async listModels() {
+      return { provider: "claude", fetchedAt: "", requestId: "", models: [{ provider: "claude", id: "claude-sonnet-5-5", label: "Sonnet 5.5" }] };
+    },
+    async listModes() {
+      return { provider: "claude", fetchedAt: "", requestId: "", modes: [{ id: "plan", label: "Plan Mode" }] };
+    },
+  };
+  assert.deepEqual(await listApproverModels(disabledOnly), []);
+  await assert.rejects(validateApproverModel("claude/claude-sonnet-5-5", disabledOnly), /read-only/);
+
+  // When one variant throws during discovery, other healthy trusted providers are still returned.
+  const partialFailure = {
+    async snapshot() {
+      return {
+        requestId: "req_partial",
+        entries: [
+          {
+            provider: "claude",
+            label: "Claude",
+            enabled: true,
+            status: "available" as const,
+            modes: [{ id: "plan", label: "Plan" }],
+            models: [{ provider: "claude", id: "claude-sonnet-5-5", label: "Sonnet 5.5" }],
+          },
+          { provider: "claude-mix", label: "Claude · mix", enabled: true, status: "available" as const },
+        ],
+      };
+    },
+    async listModels(provider: string) {
+      if (provider === "claude-mix") throw new Error("temporary probe failure");
+      return { provider, fetchedAt: "", requestId: "", models: [] };
+    },
+    async listModes(provider: string) {
+      if (provider === "claude-mix") throw new Error("temporary probe failure");
+      return { provider, fetchedAt: "", requestId: "", modes: [{ id: "plan", label: "Plan" }] };
+    },
+  };
+  assert.deepEqual(await listApproverModels(partialFailure, policy), [{ id: "claude/claude-sonnet-5-5", label: "Sonnet 5.5" }]);
 });
 
 test("ApproverSettingsStore.getSnapshot and PermissionRouterEngine.getApproverSettings expose global and workspace state", (t) => {

@@ -39,19 +39,29 @@ interface WorkspaceApproverCardProps {
   defaultModel: string;
   models: readonly ModelOption[];
   disabled: boolean;
+  enabledError: string | null;
+  modelError: string | null;
   onChange(change: ApproverSettingChange): void;
 }
 
-function WorkspaceApproverCard({ workspaceId, title, hint, enabled, workspaceModel, defaultModel, models, disabled, onChange }: WorkspaceApproverCardProps) {
+function WorkspaceApproverCard({ workspaceId, title, hint, enabled, workspaceModel, defaultModel, models, disabled, enabledError, modelError, onChange }: WorkspaceApproverCardProps) {
   const defaultSummary = modelLabelFor(defaultModel, models);
   const options = [{ value: GLOBAL_DEFAULT_OPTION, label: `Use global default (${defaultSummary})` }, ...selectOptionsWithCurrent(models, workspaceModel)];
 
   return (
     <SettingsCard>
-      <SettingsSwitch label={title} hint={hint} value={enabled} disabled={disabled} onValueChange={(nextEnabled) => onChange({ kind: "enabled", workspaceId, enabled: nextEnabled })} />
+      <SettingsSwitch
+        label={title}
+        hint={hint}
+        error={enabledError}
+        value={enabled}
+        disabled={disabled}
+        onValueChange={(nextEnabled) => onChange({ kind: "enabled", workspaceId, enabled: nextEnabled })}
+      />
       <SettingsSelect
         label="Approver model"
         hint={workspaceModel ? "Workspace override. Changing it retires the workspace's active approver." : `Inherits global default (${defaultSummary}).`}
+        error={modelError}
         value={workspaceModel ?? GLOBAL_DEFAULT_OPTION}
         options={options}
         disabled={disabled}
@@ -74,10 +84,12 @@ interface LiveWorkspaceRowProps {
   defaultModel: string;
   models: readonly ModelOption[];
   disabled: boolean;
+  enabledError: string | null;
+  modelError: string | null;
   onChange(change: ApproverSettingChange): void;
 }
 
-function LiveWorkspaceRow({ workspaceRef, stored, readable, defaultModel, models, disabled, onChange }: LiveWorkspaceRowProps) {
+function LiveWorkspaceRow({ workspaceRef, stored, readable, defaultModel, models, disabled, enabledError, modelError, onChange }: LiveWorkspaceRowProps) {
   const workspace = useWorkspace(workspaceRef);
   if (!workspace || workspace.archivingAt) return null;
 
@@ -96,6 +108,8 @@ function LiveWorkspaceRow({ workspaceRef, stored, readable, defaultModel, models
       defaultModel={defaultModel}
       models={models}
       disabled={disabled}
+      enabledError={enabledError}
+      modelError={modelError}
       onChange={onChange}
     />
   );
@@ -110,17 +124,20 @@ export function PermissionRouterSettingsScreen({ theme, host, layout }: PluginSu
   const hostWorkspaces = allWorkspaces.filter((ref) => ref.hostId === host.id);
 
   const settingsQuery = useQuery({
-    queryKey: ["permission-router", "approver-settings"],
+    queryKey: ["permission-router", host.id, "approver-settings"],
     queryFn: () => fetchSettings({}),
   });
   const modelsQuery = useQuery({
-    queryKey: ["permission-router", "approver-models"],
+    queryKey: ["permission-router", host.id, "approver-models"],
     queryFn: () => fetchModels({}),
   });
   const mutation = useMutation({
     mutationFn: (change: ApproverSettingChange) => saveSetting(change),
     onSuccess: async () => {
-      await Promise.all([queryClient.invalidateQueries({ queryKey: ["permission-router", "approver-settings"] }), queryClient.invalidateQueries({ queryKey: ["permission-router", "workspace"] })]);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["permission-router", host.id, "approver-settings"] }),
+        queryClient.invalidateQueries({ queryKey: ["permission-router", host.id, "workspace"] }),
+      ]);
     },
   });
 
@@ -157,13 +174,19 @@ export function PermissionRouterSettingsScreen({ theme, host, layout }: PluginSu
   const liveIds = new Set(hostWorkspaces.map((ref) => ref.id));
   const extraStored = settings.workspaces.filter((entry) => !liveIds.has(entry.id));
 
+  const failedChange = mutation.isError ? mutation.variables : null;
+  const failedMessage = mutation.isError ? mutation.error.message : null;
+  const defaultModelError = failedChange?.kind === "defaultModel" ? failedMessage : null;
+  const workspaceErrorFor = (workspaceId: string, kind: "enabled" | "workspaceModel"): string | null =>
+    failedChange && failedChange.kind === kind && failedChange.workspaceId === workspaceId ? failedMessage : null;
+
   const modelsHint = modelsQuery.isFetching
     ? "Loading available read-only Claude models from Paseo…"
     : modelsQuery.isError
       ? modelsQuery.error.message
       : models.length === 0
-        ? "No sandboxed Claude providers with plan mode are currently available."
-        : `${models.length} read-only Claude model${models.length === 1 ? "" : "s"} available across sandboxed Claude providers.`;
+        ? "No trusted Claude providers with plan mode are currently enabled."
+        : `${models.length} read-only Claude model${models.length === 1 ? "" : "s"} available across trusted Claude providers.`;
 
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: pad, gap }}>
@@ -172,7 +195,7 @@ export function PermissionRouterSettingsScreen({ theme, host, layout }: PluginSu
           {!settings.readable ? (
             <SettingsRow
               label="Approver settings file is unreadable"
-              hint="Repair ~/.local/state/paseo-permission-router/settings.json before saving changes. L3 review is currently off."
+              hint="Repair $XDG_STATE_HOME/paseo-permission-router/settings.json (default ~/.local/state/paseo-permission-router/settings.json) before saving changes. L3 review is currently off."
               error="Unreadable settings.json"
             />
           ) : null}
@@ -182,7 +205,7 @@ export function PermissionRouterSettingsScreen({ theme, host, layout }: PluginSu
             value={settings.defaultModel}
             options={defaultOptions}
             disabled={controlsDisabled}
-            error={mutation.isError ? mutation.error.message : null}
+            error={defaultModelError}
             onValueChange={(model) => mutation.mutate({ kind: "defaultModel", model })}
           />
           <SettingsAction label="Approver model catalog" hint={modelsHint} actionLabel="Refresh" disabled={modelsQuery.isFetching} onPress={() => void modelsQuery.refetch()} />
@@ -200,6 +223,8 @@ export function PermissionRouterSettingsScreen({ theme, host, layout }: PluginSu
               defaultModel={settings.defaultModel}
               models={models}
               disabled={controlsDisabled}
+              enabledError={workspaceErrorFor(ref.id, "enabled")}
+              modelError={workspaceErrorFor(ref.id, "workspaceModel")}
               onChange={(change) => mutation.mutate(change)}
             />
           ))}
@@ -214,6 +239,8 @@ export function PermissionRouterSettingsScreen({ theme, host, layout }: PluginSu
               defaultModel={settings.defaultModel}
               models={models}
               disabled={controlsDisabled}
+              enabledError={workspaceErrorFor(entry.id, "enabled")}
+              modelError={workspaceErrorFor(entry.id, "workspaceModel")}
               onChange={(change) => mutation.mutate(change)}
             />
           ))}

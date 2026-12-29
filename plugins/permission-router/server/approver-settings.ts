@@ -3,17 +3,34 @@ import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { ApproverSettingChange, ApproverSettings, GlobalApproverSettings } from "../shared/router";
+import { RUNTIME_POLICY } from "./compiled-policy";
 import { defaultMemoryStorePath, writePrivateState } from "./memory";
 
 const DEFAULT_MODEL = "claude/claude-sonnet-5-5";
 type ModelCatalog = Pick<PluginHandlerContext["paseo"]["providers"], "listModels" | "listModes"> & Partial<Pick<PluginHandlerContext["paseo"]["providers"], "snapshot">>;
 
-// Paseo's native Claude provider and its sandboxed variants (`extends: "claude"`, excluding
-// `*-unsandboxed`) append system instructions and support Claude Code plan mode.
-export function readOnlyApproverMode(provider: string): string | null {
-  if (provider === "claude") return "plan";
-  if (provider.startsWith("claude-") && !provider.includes("unsandboxed")) return "plan";
-  return null;
+export interface ApproverPolicy {
+  trustedClaudeApproverProviders?: readonly string[];
+}
+
+function trustedApproverProviders(policy: ApproverPolicy | null = RUNTIME_POLICY as ApproverPolicy | null): ReadonlySet<string> {
+  const allowed = new Set<string>(["claude"]);
+  const extra = policy?.trustedClaudeApproverProviders;
+  if (Array.isArray(extra)) {
+    for (const raw of extra) {
+      if (typeof raw !== "string") continue;
+      const id = raw.trim();
+      if (id && !id.includes("/") && !id.includes("unsandboxed")) allowed.add(id);
+    }
+  }
+  return allowed;
+}
+
+// Paseo's native Claude provider, plus any sandboxed Claude variants explicitly trusted in
+// RUNTIME_POLICY.trustedClaudeApproverProviders (never `*-unsandboxed`), append system
+// instructions and support Claude Code plan mode and `--tools`.
+export function readOnlyApproverMode(provider: string, policy?: ApproverPolicy | null): string | null {
+  return trustedApproverProviders(policy).has(provider) ? "plan" : null;
 }
 
 interface ProviderModelOption {
@@ -28,8 +45,8 @@ interface ProviderCandidate {
   modes?: ReadonlyArray<{ id: string }>;
 }
 
-async function listModelsForProvider(providers: ModelCatalog, candidate: ProviderCandidate, strict: boolean): Promise<ProviderModelOption[]> {
-  const mode = readOnlyApproverMode(candidate.provider);
+async function listModelsForProvider(providers: ModelCatalog, candidate: ProviderCandidate, strict: boolean, policy?: ApproverPolicy | null): Promise<ProviderModelOption[]> {
+  const mode = readOnlyApproverMode(candidate.provider, policy);
   if (!mode) return [];
 
   let modes = candidate.modes;
@@ -62,31 +79,35 @@ async function listModelsForProvider(providers: ModelCatalog, candidate: Provide
     }));
 }
 
-export async function listApproverModels(providers: ModelCatalog): Promise<ProviderModelOption[]> {
+export async function listApproverModels(providers: ModelCatalog, policy?: ApproverPolicy | null): Promise<ProviderModelOption[]> {
   if (typeof providers.snapshot !== "function") {
-    return listModelsForProvider(providers, { provider: "claude" }, true);
+    return listModelsForProvider(providers, { provider: "claude" }, true, policy);
   }
 
-  let candidates: ProviderCandidate[] = [];
+  let snap: Awaited<ReturnType<NonNullable<ModelCatalog["snapshot"]>>>;
   try {
-    const snap = await providers.snapshot();
-    candidates = snap.entries
-      .filter((entry) => entry.enabled !== false && readOnlyApproverMode(entry.provider) !== null)
-      .sort((a, b) => (a.provider === "claude" ? -1 : b.provider === "claude" ? 1 : 0));
+    snap = await providers.snapshot();
   } catch {
-    // Fall back to the default native Claude provider if snapshot discovery is temporarily unavailable.
+    // Fall back to the default native Claude provider only when snapshot discovery fails.
+    return listModelsForProvider(providers, { provider: "claude" }, true, policy);
   }
 
-  if (candidates.length === 0) {
-    return listModelsForProvider(providers, { provider: "claude" }, true);
+  const candidates: ProviderCandidate[] = snap.entries
+    .filter((entry) => entry.enabled !== false && readOnlyApproverMode(entry.provider, policy) !== null)
+    .sort((a, b) => (a.provider === "claude" ? -1 : b.provider === "claude" ? 1 : 0));
+
+  if (candidates.length === 0) return [];
+
+  if (candidates.length === 1) {
+    return listModelsForProvider(providers, candidates[0], true, policy);
   }
 
-  const strict = candidates.length === 1;
-  const groups = await Promise.all(candidates.map((candidate) => listModelsForProvider(providers, candidate, strict)));
+  const settled = await Promise.allSettled(candidates.map((candidate) => listModelsForProvider(providers, candidate, false, policy)));
   const seen = new Set<string>();
   const combined: ProviderModelOption[] = [];
-  for (const group of groups) {
-    for (const option of group) {
+  for (const outcome of settled) {
+    if (outcome.status !== "fulfilled") continue;
+    for (const option of outcome.value) {
       if (seen.has(option.id)) continue;
       seen.add(option.id);
       combined.push(option);
@@ -95,8 +116,8 @@ export async function listApproverModels(providers: ModelCatalog): Promise<Provi
   return combined;
 }
 
-export async function validateApproverModel(model: string, providers: ModelCatalog): Promise<void> {
-  if (!readOnlyApproverMode(model.split("/", 1)[0]) || !(await listApproverModels(providers)).some(({ id }) => id === model)) {
+export async function validateApproverModel(model: string, providers: ModelCatalog, policy?: ApproverPolicy | null): Promise<void> {
+  if (!readOnlyApproverMode(model.split("/", 1)[0], policy) || !(await listApproverModels(providers, policy)).some(({ id }) => id === model)) {
     throw new Error("Select a model from a provider with a supported read-only approver mode.");
   }
 }

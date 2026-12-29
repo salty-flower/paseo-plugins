@@ -30,7 +30,7 @@ The creation hook drops unattended mode selections so the provider default appli
 
 Open **Settings → Plugins → Permission router** (or run **Permission router settings** in Command Center) to change the global default L3 model or configure L3 enablement and model overrides per workspace.
 You can also open **Approval memory** from the workspace Command Center to see the effective L3 state and model or clear saved approvals for that workspace.
-The model picker reads available models from Paseo across sandboxed Claude providers (`claude` and sandboxed `claude-*` variants, excluding `*-unsandboxed`) that support Claude Code `plan` mode and system-prompt append.
+The model picker reads available models from Paseo for the native `claude` provider and any sandboxed Claude provider IDs explicitly allowlisted in `RUNTIME_POLICY.trustedClaudeApproverProviders` (never `*-unsandboxed`) that support Claude Code `plan` mode and system-prompt append.
 The initial default is `claude/claude-sonnet-5-5`.
 Claude Code and provider credentials are needed for automated L3 review.
 
