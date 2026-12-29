@@ -1,17 +1,17 @@
 # Permission router
 
-Permission Router handles tool approval requests from OpenCode and Antigravity agents in Paseo.
+Permission Router handles tool approval requests from OpenCode, Claude Code, and Antigravity agents in Paseo.
 It shows pending reviews in the workspace list and agent footer, and keeps human-saved approvals scoped to the workspace, sandbox mode, and exact action.
 It also removes unattended permission modes and automatic acceptance when a new Paseo agent is created.
 
 ## How permissions are routed
 
 1. **L1 — Deterministic gate.** The OpenCode classifier checks requests before they reach Paseo.
-   The router runs the same Hard Floor and dirty-file checks on supported Antigravity prompts.
+   The router runs the same Hard Floor and dirty-file checks on supported Claude Code and Antigravity tool prompts.
    Sensitive actions such as credential access, pushes, and external writes go straight to human review.
 2. **L2 — Optional scorer.** OpenCode can use a configured decision model to score eligible requests.
    The supplied OpenCode configuration leaves scoring off.
-   Antigravity's own Auto evaluator acts before the router receives its remaining prompts.
+   In Claude Code Auto Mode and Antigravity Auto, the provider evaluates tool calls first and only prompts that reach Paseo enter L3.
 3. **L3 — Workspace approver.** A read-only Claude Code session reviews remaining requests using the worker's action, relevant task instructions, and recent tool calls.
    The reviewer can approve once, deny with a reason, or send the request to the human.
 4. **L4 — Human approval.** Review the original permission prompt in Paseo.
@@ -56,7 +56,8 @@ Only provider prefixes explicitly trusted by the runtime policy are treated as s
 The reviewer sends a bounded bundle to the Claude provider, including commands or tool arguments and relevant human or delegated instructions.
 It can also read project files during review.
 OpenCode sends the action and recent user messages to its decision provider only when L2 is enabled.
-The router handles Antigravity prompts with identifiable single-use yes and no actions.
+The router handles Claude Code tool prompts while leaving plan and question prompts (`ExitPlanMode`, `EnterPlanMode`, `AskUserQuestion`) with the human.
+It handles Antigravity prompts with identifiable single-use yes and no actions.
 An ancestor agent can answer some subagent permission prompts directly through Paseo, and the router excludes those responses from saved memory.
 Interactive human approval remains available when L2 is off and L3 has no usable reviewer.
 With L2 configured, an L3 failure can still release deterministically local requests inside an identified sandbox run.

@@ -1,7 +1,7 @@
 {
   "id": "permission-router",
   "name": "Permission router",
-  "description": "Routes OpenCode and Antigravity permission requests through workspace review, human approval, and saved workspace decisions.",
+  "description": "Routes OpenCode, Claude Code, and Antigravity permission requests through workspace review, human approval, and saved workspace decisions.",
   "requirements": {
     "paseo": ">=0.22.4"
   }

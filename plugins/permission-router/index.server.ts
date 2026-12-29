@@ -5,6 +5,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { buildAgyRoute, isAntigravityProvider } from "./server/agy-route";
 import { ApproverSettingsStore, defaultApproverSettingsPath, listApproverModels, readOnlyApproverMode, validateApproverModel } from "./server/approver-settings";
 import { isOpenCodeProvider, requireAttendedConfig } from "./server/attended-only";
+import { buildClaudeRoute, isClaudePermissionRequest } from "./server/claude-route";
 import { L3_APPROVER_ROLE_META_KEY, L3_APPROVER_ROLE_VALUE, PermissionRouterEngine } from "./server/l3-lifecycle";
 import { WorkspaceApprovalMemory } from "./server/memory";
 import { parseRouteMetadata } from "./server/route-meta";
@@ -204,20 +205,25 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.permission.before", async ({ agent, request }, context) => {
     activePaseo = context.paseo;
     if (engine.isL3ApproverAgent(agent.id)) return;
+    if (agent.metadata?.[L3_APPROVER_ROLE_META_KEY] === L3_APPROVER_ROLE_VALUE) return;
     if (request.kind === "question") return;
 
     const wsInfo = agentWorkspaces.get(agent.id);
     const workspaceId = agent.workspaceId ?? wsInfo?.workspaceId ?? `cwd:${agent.cwd}`;
     const cwd = agent.cwd || wsInfo?.cwd || "";
 
-    // OpenCode's classifier writes the route into the request; Antigravity's is built here.
+    // OpenCode's classifier writes the route into the request; Antigravity's and Claude's are built here.
     let { humanSummary, meta } = isOpenCodeProvider(agent.provider) ? parseRouteMetadata(request.description) : { humanSummary: request.description ?? "", meta: null };
     let onceActionIds: { allow: string; deny: string } | undefined;
     if (!meta && isAntigravityProvider(agent.provider)) {
       const route = await buildAgyRoute({ request, cwd, provider: agent.provider });
       if (route) ({ humanSummary, meta, actionIds: onceActionIds } = route);
     }
-    if (!meta) return; // Other providers, and agy requests without clear once options, stay with the human.
+    if (!meta && isClaudePermissionRequest(agent.provider, request)) {
+      const route = await buildClaudeRoute({ request, cwd, provider: agent.provider });
+      if (route) ({ humanSummary, meta, actionIds: onceActionIds } = route);
+    }
+    if (!meta) return; // Other providers, non-tool prompts, and ambiguous action sets stay with the human.
 
     await engine.handlePermissionBefore({
       requestId: request.id,

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import os from "node:os";
@@ -16,10 +17,12 @@ const hook = registerHooks({
     return next(specifier, context);
   },
 });
+const { default: contributePermissionRouter } = await import("../../plugins/permission-router/index.server.ts");
 const { buildAgyRoute, isAntigravityProvider, pickOnceActions } = await import("../../plugins/permission-router/server/agy-route.ts");
 const { ApproverSettingsStore, listApproverModels, readOnlyApproverMode, validateApproverModel } = await import("../../plugins/permission-router/server/approver-settings.ts");
 const { isOpenCodeProvider, requireAttendedConfig } = await import("../../plugins/permission-router/server/attended-only.ts");
 const { extractAuthorizationMessages, WorkerAuthorizationTracker } = await import("../../plugins/permission-router/server/authorization-context.ts");
+const { buildClaudeRoute, isClaudePermissionRequest, isClaudeProvider } = await import("../../plugins/permission-router/server/claude-route.ts");
 const { PermissionRouterEngine } = await import("../../plugins/permission-router/server/l3-lifecycle.ts");
 const { extractL3Verdicts, readL3Turn } = await import("../../plugins/permission-router/server/l3-verdict.ts");
 const { WorkspaceApprovalMemory } = await import("../../plugins/permission-router/server/memory.ts");
@@ -1851,4 +1854,574 @@ test("ApproverSettingsStore.getSnapshot and PermissionRouterEngine.getApproverSe
   const corrupt = new ApproverSettingsStore(corruptPath);
   assert.equal(corrupt.getSnapshot().readable, false);
   assert.throws(() => corrupt.update({ kind: "defaultModel", model: "claude/claude-sonnet-5-5" }), /Repair/);
+});
+
+test("isClaudePermissionRequest matches Claude variants and rejects spoofed non-Claude request.provider values", () => {
+  for (const provider of ["claude", "claude/claude-sonnet-5-5", "claude-mix", "claude-mix/gpt-6.2-sol", "claude-unsandboxed", "claude-mix-unsandboxed"]) {
+    assert.equal(isClaudeProvider(provider), true, provider);
+    assert.equal(isClaudePermissionRequest(provider, { provider: "claude" }), true, `${provider} with request.provider=claude`);
+    assert.equal(isClaudePermissionRequest(provider, {}), true, `${provider} without request.provider`);
+  }
+  // A custom Claude variant whose adapter sets request.provider = "claude" still matches.
+  assert.equal(isClaudePermissionRequest("my-claude-lane", { provider: "claude" }), true);
+
+  // Explicit non-claude request.provider MUST be rejected even when agent.provider looks Claude-like.
+  for (const reqProvider of ["codex", "opencode", "acp", "copilot", ""]) {
+    assert.equal(isClaudePermissionRequest("claude", { provider: reqProvider }), false, `claude + ${reqProvider}`);
+    assert.equal(isClaudePermissionRequest("claude-mix", { provider: reqProvider }), false, `claude-mix + ${reqProvider}`);
+    assert.equal(isClaudePermissionRequest("claude-proxy", { provider: reqProvider }), false, `claude-proxy + ${reqProvider}`);
+  }
+
+  for (const nonClaude of ["codex", "opencode", "antigravity-sandboxed", "claudecode", "claude-"]) {
+    assert.equal(isClaudeProvider(nonClaude), false, nonClaude);
+    assert.equal(isClaudePermissionRequest(nonClaude, {}), false, nonClaude);
+  }
+});
+
+test("buildClaudeRoute leaves non-tool prompts and ambiguous actions to the human", async () => {
+  const base = { cwd: "/repo", provider: "claude" };
+  assert.equal(
+    await buildClaudeRoute({
+      ...base,
+      request: { id: "plan_1", provider: "claude", kind: "plan", name: "ExitPlanMode", actions: AGY_ACTIONS },
+    }),
+    null,
+  );
+  assert.equal(
+    await buildClaudeRoute({
+      ...base,
+      request: { id: "plan_2", provider: "claude", kind: "tool", name: "ExitPlanMode" },
+    }),
+    null,
+  );
+  assert.equal(
+    await buildClaudeRoute({
+      ...base,
+      request: { id: "plan_3", provider: "claude", kind: "tool", name: "EnterPlanMode" },
+    }),
+    null,
+  );
+  assert.equal(
+    await buildClaudeRoute({
+      ...base,
+      request: { id: "q_1", provider: "claude", kind: "question", name: "AskUserQuestion" },
+    }),
+    null,
+  );
+  assert.equal(
+    await buildClaudeRoute({
+      ...base,
+      request: { id: "q_2", provider: "claude", kind: "tool", name: "AskUserQuestion" },
+    }),
+    null,
+  );
+  assert.equal(
+    await buildClaudeRoute({
+      ...base,
+      request: { id: "mode_1", provider: "claude", kind: "mode", name: "Bash", input: { command: "echo hi" } },
+    }),
+    null,
+  );
+
+  // Ambiguous actions return null so the router cannot pick a persistent grant option.
+  assert.equal(
+    await buildClaudeRoute({
+      ...base,
+      request: {
+        id: "amb_1",
+        provider: "claude",
+        kind: "tool",
+        name: "Bash",
+        input: { command: "echo hi" },
+        actions: [
+          { id: "allow_1", label: "Allow", behavior: "allow" },
+          { id: "allow_session", label: "Allow for session", behavior: "allow" },
+          { id: "deny_1", label: "Deny", behavior: "deny" },
+        ],
+      },
+    }),
+    null,
+  );
+
+  // Identifiable once actions are preserved when present; absent actions omit actionIds.
+  const withOnce = await buildClaudeRoute({
+    ...base,
+    request: { id: "once_1", provider: "claude", kind: "tool", name: "Bash", input: { command: "echo hi" }, actions: AGY_ACTIONS },
+  });
+  assert.deepEqual(withOnce?.actionIds, { allow: "allow_once", deny: "reject_once" });
+
+  const bare = await buildClaudeRoute({
+    ...base,
+    request: { id: "bare_1", provider: "claude", kind: "tool", name: "Bash", input: { command: "echo hi" } },
+  });
+  assert.ok(bare);
+  assert.equal("actionIds" in bare, false);
+});
+
+test("buildClaudeRoute runs L1 Hard Floor, dirty-check, MCP canonicalization, and metadata mapping on Claude tool prompts", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-router-claude-test-"));
+  try {
+    execFileSync("git", ["init", "-q", dir]);
+    execFileSync("git", ["-C", dir, "config", "user.email", "test@example.com"]);
+    execFileSync("git", ["-C", dir, "config", "user.name", "Test"]);
+    const cleanScript = path.join(dir, "clean.sh");
+    writeFileSync(cleanScript, "#!/bin/sh\necho ok\n");
+    execFileSync("git", ["-C", dir, "add", "clean.sh"]);
+    execFileSync("git", ["-C", dir, "commit", "-q", "-m", "init"]);
+    const dirtyScript = path.join(dir, "dirty.sh");
+    writeFileSync(dirtyScript, "#!/bin/sh\necho dirty\n");
+
+    // Benign Bash command -> pending_l3, always cross_boundary, maps toolUseId and description.
+    const bash = await buildClaudeRoute({
+      provider: "claude-mix",
+      cwd: dir,
+      request: {
+        id: "req_bash_1",
+        provider: "claude",
+        kind: "tool",
+        name: "Bash",
+        description: "Auto Mode requested confirmation for test runner",
+        input: { command: "rg TODO ." },
+        metadata: { toolUseId: "toolu_01ClaudeBash" },
+      },
+    });
+    assert.ok(bash);
+    assert.equal(bash.meta.routeTarget, "pending_l3");
+    assert.equal(bash.meta.action, "bash");
+    assert.equal(bash.meta.actionType, "shell");
+    assert.equal(bash.meta.boundaryClass, "cross_boundary");
+    assert.equal(bash.meta.sandboxMode, "sandboxed");
+    assert.equal(bash.meta.l2Source, "claude_permission_prompt");
+    assert.equal(bash.meta.l2Reason, "Auto Mode requested confirmation for test runner");
+    assert.equal(bash.meta.toolCallId, "toolu_01ClaudeBash");
+    assert.equal("actionIds" in bash, false);
+
+    // git push -> human_only_hard_floor
+    const push = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: {
+        id: "req_push",
+        provider: "claude",
+        kind: "tool",
+        name: "Bash",
+        input: { command: "git push origin feat/claude-l3-route" },
+      },
+    });
+    assert.equal(push?.meta.routeTarget, "human_only_hard_floor");
+    assert.equal(push?.meta.boundaryClass, "hard_floor");
+    assert.equal(push?.meta.category, "git_push");
+
+    // Read on ~/.ssh/id_ed25519 (both tilde and expanded home path) -> human_only_hard_floor
+    const sshTilde = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: {
+        id: "req_ssh_tilde",
+        provider: "claude",
+        kind: "tool",
+        name: "Read",
+        input: { file_path: "~/.ssh/id_ed25519" },
+      },
+    });
+    assert.equal(sshTilde?.meta.routeTarget, "human_only_hard_floor");
+    assert.equal(sshTilde?.meta.boundaryClass, "hard_floor");
+    assert.equal(sshTilde?.meta.category, "credential_access");
+    assert.equal(sshTilde?.meta.fullCommandOrMcpCall, `read: ${path.join(os.homedir(), ".ssh/id_ed25519")}`);
+
+    // LS on ~/.ssh and Glob targeting ~/.ssh/* also hit Hard Floor credential_access
+    const lsSsh = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_ls_ssh", provider: "claude", kind: "tool", name: "LS", input: { path: "~/.ssh" } },
+    });
+    assert.equal(lsSsh?.meta.action, "ls");
+    assert.equal(lsSsh?.meta.routeTarget, "human_only_hard_floor");
+    assert.equal(lsSsh?.meta.category, "credential_access");
+
+    const globSsh = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_glob_ssh", provider: "claude", kind: "tool", name: "Glob", input: { pattern: "~/.ssh/*" } },
+    });
+    assert.equal(globSsh?.meta.action, "glob");
+    assert.equal(globSsh?.meta.routeTarget, "human_only_hard_floor");
+
+    // Dirty execution target -> human_only_dirty; clean committed script -> pending_l3 with fileHashes
+    const dirtyRun = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_dirty", provider: "claude", kind: "tool", name: "Bash", input: { command: "./dirty.sh" } },
+    });
+    assert.equal(dirtyRun?.meta.routeTarget, "human_only_dirty");
+    assert.ok((dirtyRun?.meta.dirtyPaths.length ?? 0) > 0);
+
+    const cleanRun = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_clean", provider: "claude", kind: "tool", name: "Bash", input: { command: "./clean.sh" } },
+    });
+    assert.equal(cleanRun?.meta.routeTarget, "pending_l3");
+    assert.equal(Object.keys(cleanRun?.meta.fileHashes ?? {}).length, 1);
+
+    // MCP privilege escalation vs allowed sandboxed/benign MCP calls
+    const mcpPolicy = {
+      hardFloor: {
+        sandboxedPaseoProviderPrefixes: ["claude"],
+        safePaseoModeIds: ["default", "auto", "plan"],
+      },
+    };
+    const unsafeCreate = await buildClaudeRoute({
+      provider: "claude-mix-unsandboxed/gpt-6.2-sol",
+      cwd: dir,
+      policy: mcpPolicy,
+      request: {
+        id: "req_mcp_unsafe",
+        provider: "claude",
+        kind: "tool",
+        name: "mcp__paseo__create_agent",
+        input: { provider: "claude-unsandboxed/claude-sonnet-5-5", settings: { modeId: "auto" } },
+      },
+    });
+    assert.equal(unsafeCreate?.meta.action, "paseo_create_agent");
+    assert.equal(unsafeCreate?.meta.sandboxMode, "unsandboxed");
+    assert.equal(unsafeCreate?.meta.routeTarget, "human_only_hard_floor");
+    assert.equal(unsafeCreate?.meta.boundaryClass, "hard_floor");
+    assert.equal(unsafeCreate?.meta.category, "control_plane_escalation");
+
+    const safeCreate = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      policy: mcpPolicy,
+      request: {
+        id: "req_mcp_safe",
+        provider: "claude",
+        kind: "tool",
+        name: "mcp__paseo__create_agent",
+        input: { provider: "claude/claude-sonnet-5-5", settings: { modeId: "auto" } },
+      },
+    });
+    assert.equal(safeCreate?.meta.action, "paseo_create_agent");
+    assert.equal(safeCreate?.meta.routeTarget, "pending_l3");
+    assert.equal(safeCreate?.meta.boundaryClass, "cross_boundary");
+
+    const benignMcp = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: {
+        id: "req_mcp_benign",
+        provider: "claude",
+        kind: "tool",
+        name: "mcp__docs__search",
+        mcp: { server: "docs", tool: "search" },
+        input: { query: "permission hooks" },
+      },
+    });
+    assert.equal(benignMcp?.meta.action, "docs_search");
+    assert.equal(benignMcp?.meta.routeTarget, "pending_l3");
+    assert.equal(benignMcp?.meta.boundaryClass, "cross_boundary");
+    assert.equal(benignMcp?.meta.fullCommandOrMcpCall, 'docs_search({"query":"permission hooks"})');
+
+    // File, network, and unknown tool canonicalization
+    const multiEdit = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_edit", provider: "claude", kind: "tool", name: "MultiEdit", input: { file_path: "src/app.ts" } },
+    });
+    assert.equal(multiEdit?.meta.action, "edit");
+    assert.equal(multiEdit?.meta.fullCommandOrMcpCall, `edit: ${path.join(dir, "src/app.ts")}`);
+
+    const nbEdit = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_nb", provider: "claude", kind: "tool", name: "NotebookEdit", input: { notebook_path: "nb.ipynb" } },
+    });
+    assert.equal(nbEdit?.meta.action, "edit");
+    assert.equal(nbEdit?.meta.fullCommandOrMcpCall, `edit: ${path.join(dir, "nb.ipynb")}`);
+
+    const writeEnv = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_w_env", provider: "claude", kind: "tool", name: "Write", input: { file_path: ".env" } },
+    });
+    assert.equal(writeEnv?.meta.action, "write");
+    assert.equal(writeEnv?.meta.routeTarget, "human_only_hard_floor");
+
+    const fetchRoute = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_fetch", provider: "claude", kind: "tool", name: "WebFetch", input: { url: "https://paseo.sh/docs" } },
+    });
+    assert.equal(fetchRoute?.meta.action, "webfetch");
+    assert.equal(fetchRoute?.meta.fullCommandOrMcpCall, "webfetch: https://paseo.sh/docs");
+
+    const searchRoute = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_search", provider: "claude", kind: "tool", name: "WebSearch", input: { query: "paseo plugins" } },
+    });
+    assert.equal(searchRoute?.meta.action, "websearch");
+    assert.equal(searchRoute?.meta.fullCommandOrMcpCall, "websearch: paseo plugins");
+
+    const unknown1 = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_u1", provider: "claude", kind: "tool", name: "CustomWidget", input: { step: 1 } },
+    });
+    const unknown2 = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_u2", provider: "claude", kind: "tool", name: "CustomWidget", input: { step: 2 } },
+    });
+    assert.equal(unknown1?.meta.action, "claude_CustomWidget");
+    assert.equal(unknown1?.meta.boundaryClass, "cross_boundary");
+    assert.notEqual(unknown1?.meta.payloadHash, unknown2?.meta.payloadHash);
+    assert.match(unknown1?.meta.fullCommandOrMcpCall ?? "", /"step":1/);
+
+    // Oversized payload hits the wire ceiling and escalates directly to human_only_hard_floor
+    const huge = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_huge", provider: "claude", kind: "tool", name: "Bash", input: { command: `echo ${"x".repeat(17_000)}` } },
+    });
+    assert.equal(huge?.meta.payloadOversized, true);
+    assert.equal(huge?.meta.routeTarget, "human_only_hard_floor");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Claude requests route through L3 for bare single-use allow, degrade fail-closed on L3 failure, and never recurse on the L3 approver", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-router-claude-engine-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const replies: Array<{ agentId: string; requestId: string; response: Record<string, unknown> }> = [];
+  const approverTimeline: Array<{ turnId: string; item: Record<string, unknown> }> = [];
+  let spawnCount = 0;
+  let failSpawn = false;
+  let lastPrompt = "";
+
+  const engine = new PermissionRouterEngine({
+    memory: new WorkspaceApprovalMemory(path.join(dir, "memory.json")),
+    // Even with unsandboxedWorkdirCountsAsLocal enabled, Claude prompts are cross_boundary and MUST NOT fail open.
+    policy: { unsandboxedWorkdirCountsAsLocal: true },
+    l3TimeoutMs: 5_000,
+    replyConfirmTimeoutMs: 1_000,
+    timelineSettleMs: 0,
+    host: {
+      async respondToPermission(agentId, requestId, response) {
+        replies.push({ agentId, requestId, response: { ...response } });
+        queueMicrotask(() => engine.handlePermissionAfter({ requestId, behavior: response.behavior, selectedActionId: response.selectedActionId }));
+      },
+      async getTimelinePage(agentId) {
+        if (agentId.startsWith("ag_l3_")) return { entries: approverTimeline };
+        return {
+          entries: [
+            { item: { type: "user_message", messageId: "u1", text: "Run the test suite and check status." } },
+            { item: { type: "tool_call", callId: "toolu_in_flight", name: "Bash", status: "running", detail: { type: "shell", command: "pnpm test" } } },
+          ],
+        };
+      },
+      async spawnWorkspaceL3Approver() {
+        if (failSpawn) throw new Error("Claude L3 backend unavailable");
+        return `ag_l3_${++spawnCount}`;
+      },
+      async sendToL3Approver(_approverId, prompt) {
+        lastPrompt = prompt;
+        approverTimeline.push({ turnId: `t${approverTimeline.length + 1}`, item: { type: "user_message", text: prompt } });
+      },
+      async archiveAgent() {},
+    },
+  });
+  t.after(() => engine.dispose());
+
+  // 1. Route a Claude Bash prompt (no actions array) -> L3 approves once with bare `{ behavior: "allow" }`.
+  const allowRoute = await buildClaudeRoute({
+    provider: "claude-mix",
+    cwd: dir,
+    request: {
+      id: "req_claude_allow",
+      provider: "claude",
+      kind: "tool",
+      name: "Bash",
+      description: "Command runs test suite",
+      input: { command: "pnpm test" },
+      metadata: { toolUseId: "toolu_in_flight" },
+    },
+  });
+  assert.ok(allowRoute);
+  await engine.handlePermissionBefore({
+    requestId: "req_claude_allow",
+    agentId: "ag_claude_worker",
+    workspaceId: "wks_claude",
+    cwd: dir,
+    requestPreview: `Bash: ${allowRoute.meta.fullCommandOrMcpCall}`,
+    humanSummary: allowRoute.humanSummary,
+    meta: allowRoute.meta,
+  });
+  assert.equal(engine.isL3ApproverAgent("ag_l3_1"), true);
+
+  // Verify toolUseId prevented the in-flight call under review from being duplicated in untrusted.newToolCalls,
+  // and that description reached L3 as l2.reason.
+  const sentBundle = JSON.parse(lastPrompt.split("\n").at(-1) ?? "{}") as L3ReviewBundle;
+  assert.equal(sentBundle.l2.source, "claude_permission_prompt");
+  assert.equal(sentBundle.l2.reason, "Command runs test suite");
+  assert.deepEqual(sentBundle.untrusted.newToolCalls, []);
+
+  const turnId = approverTimeline.at(-1)?.turnId ?? "t1";
+  approverTimeline.push({
+    turnId,
+    item: {
+      type: "assistant_message",
+      text: verdictLine({
+        requestId: "req_claude_allow",
+        payloadHash: allowRoute.meta.payloadHash,
+        behavior: "allow",
+        reason: "authorized test run",
+      }),
+    },
+  });
+  await engine.handleL3TurnEnded("ag_l3_1", { kind: "completed" }, turnId);
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.deepEqual(replies, [
+    {
+      agentId: "ag_claude_worker",
+      requestId: "req_claude_allow",
+      response: { behavior: "allow" },
+    },
+  ]);
+
+  // 2. L3 failure on a Claude prompt MUST stay l3_degraded_to_human (never fails open, even for a local rg command).
+  engine.handleAgentClosed("ag_l3_1");
+  failSpawn = true;
+  const localCmdRoute = await buildClaudeRoute({
+    provider: "claude",
+    cwd: dir,
+    request: {
+      id: "req_claude_degrade",
+      provider: "claude",
+      kind: "tool",
+      name: "Bash",
+      input: { command: "rg TODO src/" },
+    },
+  });
+  assert.ok(localCmdRoute);
+  assert.equal(localCmdRoute.meta.boundaryClass, "cross_boundary");
+  await engine.handlePermissionBefore({
+    requestId: "req_claude_degrade",
+    agentId: "ag_claude_worker",
+    workspaceId: "wks_claude",
+    cwd: dir,
+    requestPreview: `Bash: ${localCmdRoute.meta.fullCommandOrMcpCall}`,
+    humanSummary: localCmdRoute.humanSummary,
+    meta: localCmdRoute.meta,
+  });
+  assert.equal(replies.length, 1); // No auto-allow reply sent!
+  const pending = engine.getWorkspaceStatus("wks_claude").pending;
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].requestId, "req_claude_degrade");
+  assert.equal(pending[0].state, "l3_degraded_to_human");
+});
+
+test("index.server agent.permission.before routes Claude tool prompts, skips ExitPlanMode/AskUserQuestion, and guards L3 approver recursion", async (t) => {
+  const hooks = new Map<string, (payload: Record<string, unknown>, context: Record<string, unknown>) => Promise<unknown>>();
+  const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+  const permissionReplies: Array<{ agentId: string; requestId: string; response: unknown }> = [];
+
+  const serverStub = {
+    addHook(name: string, handler: (payload: Record<string, unknown>, context: Record<string, unknown>) => Promise<unknown>) {
+      hooks.set(name, handler);
+      return () => hooks.delete(name);
+    },
+    handle() {
+      return () => {};
+    },
+    notifications: {
+      async send() {},
+    },
+  };
+  const dispose = contributePermissionRouter(serverStub as never);
+  t.after(() => dispose());
+
+  const paseoStub = {
+    workspaces: {
+      ref() {
+        return {
+          agents: {
+            async create() {
+              return { id: "ag_l3_claude_approver" };
+            },
+          },
+        };
+      },
+    },
+    agents: {
+      async create() {
+        return { id: "ag_l3_claude_approver" };
+      },
+      ref(agentId: string) {
+        return {
+          async respondToPermission(arg: { requestId: string; response: unknown }) {
+            permissionReplies.push({ agentId, requestId: arg.requestId, response: arg.response });
+          },
+          async refresh() {
+            return { agent: { pendingPermissions: [] } };
+          },
+          timeline: {
+            async refetch() {
+              return { entries: [{ item: { type: "user_message", messageId: "m1", text: "Check git status" } }] };
+            },
+          },
+          async send(prompt: string) {
+            sentPrompts.push({ agentId, prompt });
+          },
+          async archive() {},
+        };
+      },
+    },
+  };
+
+  const permBefore = hooks.get("agent.permission.before");
+  assert.ok(permBefore);
+  const ctx = { paseo: paseoStub };
+
+  // ExitPlanMode and AskUserQuestion stay with the human (no L3 approver spawned).
+  await permBefore(
+    {
+      agent: { id: "ag_claude_1", workspaceId: "wks_hook", parentAgentId: null, provider: "claude-mix", cwd: "/repo", background: false, metadata: {} },
+      request: { id: "req_plan", provider: "claude", kind: "plan", name: "ExitPlanMode" },
+    },
+    ctx,
+  );
+  await permBefore(
+    {
+      agent: { id: "ag_claude_1", workspaceId: "wks_hook", parentAgentId: null, provider: "claude", cwd: "/repo", background: false, metadata: {} },
+      request: { id: "req_q", provider: "claude", kind: "question", name: "AskUserQuestion" },
+    },
+    ctx,
+  );
+  assert.equal(sentPrompts.length, 0);
+
+  // Eligible Claude Bash request spawns L3 approver and sends review bundle.
+  await permBefore(
+    {
+      agent: { id: "ag_claude_1", workspaceId: "wks_hook", parentAgentId: null, provider: "claude-mix", cwd: "/repo", background: false, metadata: {} },
+      request: { id: "req_tool", provider: "claude", kind: "tool", name: "Bash", input: { command: "git status" }, metadata: { toolUseId: "toolu_hook_1" } },
+    },
+    ctx,
+  );
+  assert.equal(sentPrompts.length, 1);
+  assert.equal(sentPrompts[0].agentId, "ag_l3_claude_approver");
+
+  // Recursion guard: if the Claude L3 approver itself emits a permission prompt, it is ignored!
+  await permBefore(
+    {
+      agent: { id: "ag_l3_claude_approver", workspaceId: "wks_hook", parentAgentId: null, provider: "claude", cwd: "/repo", background: true, metadata: {} },
+      request: { id: "req_approver_self", provider: "claude", kind: "tool", name: "Bash", input: { command: "git status" } },
+    },
+    ctx,
+  );
+  assert.equal(sentPrompts.length, 1);
+  assert.equal(permissionReplies.length, 0);
 });

@@ -130,7 +130,11 @@
         {
           typecheck = nodeCheck "typecheck" "node scripts/typecheck.mjs";
           pad-tests = nodeCheck "pad-tests" "node --test scripts/test-pad.mjs";
-          permission-router-tests = nodeCheck "permission-router-tests" "pnpm run test:permission-router";
+          permission-router-tests =
+            (nodeCheck "permission-router-tests" "pnpm run test:permission-router").overrideAttrs
+              (old: {
+                nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.gitMinimal ];
+              });
           permission-classifier-tests =
             (nodeCheck "permission-classifier-tests" "pnpm run test:permission-classifier").overrideAttrs
               (old: {
