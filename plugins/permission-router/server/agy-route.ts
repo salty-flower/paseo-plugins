@@ -41,6 +41,7 @@ export interface AgyPermissionAction {
   id: string;
   label?: string;
   behavior: string;
+  intent?: string;
 }
 
 export interface AgyPermissionRequest {
@@ -70,10 +71,17 @@ export function isAntigravityProvider(provider: unknown): boolean {
   return typeof provider === "string" && provider.includes("antigravity");
 }
 
+const PERSISTENT_ACTION_PATTERN = /always|forever|session|persist|permanent|remember|don'?t\s+ask\s+again/i;
+
+function isPersistentAction(action: AgyPermissionAction): boolean {
+  if (action.intent === "implement_resume") return true;
+  return PERSISTENT_ACTION_PATTERN.test(action.id) || PERSISTENT_ACTION_PATTERN.test(action.label ?? "");
+}
+
 function pickOnce(actions: AgyPermissionAction[], behavior: "allow" | "deny"): string | null {
   const matching = actions.filter((a) => a.behavior === behavior);
-  if (matching.length === 1) return matching[0].id;
-  const once = matching.filter((a) => /once/i.test(a.id) || /once/i.test(a.label ?? ""));
+  if (matching.length === 1) return isPersistentAction(matching[0]) ? null : matching[0].id;
+  const once = matching.filter((a) => !isPersistentAction(a) && (/once/i.test(a.id) || /once/i.test(a.label ?? "")));
   return once.length === 1 ? once[0].id : null;
 }
 

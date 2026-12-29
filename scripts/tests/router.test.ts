@@ -23,7 +23,7 @@ const { ApproverSettingsStore, listApproverModels, readOnlyApproverMode, validat
 const { isOpenCodeProvider, requireAttendedConfig } = await import("../../plugins/permission-router/server/attended-only.ts");
 const { extractAuthorizationMessages, WorkerAuthorizationTracker } = await import("../../plugins/permission-router/server/authorization-context.ts");
 const { buildClaudeRoute, isClaudePermissionRequest, isClaudeProvider } = await import("../../plugins/permission-router/server/claude-route.ts");
-const { PermissionRouterEngine } = await import("../../plugins/permission-router/server/l3-lifecycle.ts");
+const { L3_APPROVER_ROLE_META_KEY, L3_APPROVER_ROLE_VALUE, PermissionRouterEngine } = await import("../../plugins/permission-router/server/l3-lifecycle.ts");
 const { extractL3Verdicts, readL3Turn } = await import("../../plugins/permission-router/server/l3-verdict.ts");
 const { WorkspaceApprovalMemory } = await import("../../plugins/permission-router/server/memory.ts");
 const { hashFileSha256, isSafeRunId } = await import("../../plugins/permission-router/server/overlay-check.ts");
@@ -1943,6 +1943,45 @@ test("buildClaudeRoute leaves non-tool prompts and ambiguous actions to the huma
     null,
   );
 
+  // Sole persistent allow options MUST also be rejected in pickOnceActions, buildAgyRoute, and buildClaudeRoute (B3).
+  const solePersistentCases = [
+    { id: "allow_always", label: "Allow", behavior: "allow" },
+    { id: "always", label: "Allow", behavior: "allow" },
+    { id: "allow_session", label: "Allow", behavior: "allow" },
+    { id: "allow", label: "Allow always", behavior: "allow" },
+    { id: "allow", label: "Allow for this session", behavior: "allow" },
+    { id: "allow", label: "Remember my choice", behavior: "allow" },
+    { id: "allow", label: "Don't ask again", behavior: "allow" },
+    { id: "implement", label: "Implement", behavior: "allow", intent: "implement_resume" },
+  ];
+  for (const persistentAllow of solePersistentCases) {
+    const actions = [persistentAllow, { id: "deny_once", label: "Reject once", behavior: "deny" }];
+    assert.equal(pickOnceActions(actions), null, `pickOnceActions should reject ${JSON.stringify(persistentAllow)}`);
+    assert.equal(
+      await buildClaudeRoute({
+        ...base,
+        request: { id: "pers_claude", provider: "claude", kind: "tool", name: "Bash", input: { command: "echo hi" }, actions },
+      }),
+      null,
+    );
+    assert.equal(
+      await buildAgyRoute({
+        cwd: "/repo",
+        provider: "antigravity-sandboxed",
+        request: { id: "pers_agy", name: "run_command", input: { CommandLine: "echo hi" }, actions },
+      }),
+      null,
+    );
+  }
+  // A genuinely non-persistent sole allow/deny pair still resolves cleanly.
+  assert.deepEqual(
+    pickOnceActions([
+      { id: "allow", label: "Allow", behavior: "allow" },
+      { id: "deny", label: "Deny", behavior: "deny" },
+    ]),
+    { allow: "allow", deny: "deny" },
+  );
+
   // Identifiable once actions are preserved when present; absent actions omit actionIds.
   const withOnce = await buildClaudeRoute({
     ...base,
@@ -2122,30 +2161,162 @@ test("buildClaudeRoute runs L1 Hard Floor, dirty-check, MCP canonicalization, an
     assert.equal(benignMcp?.meta.boundaryClass, "cross_boundary");
     assert.equal(benignMcp?.meta.fullCommandOrMcpCall, 'docs_search({"query":"permission hooks"})');
 
-    // File, network, and unknown tool canonicalization
-    const multiEdit = await buildClaudeRoute({
+    // File, network, and unknown tool canonicalization (including B2 mutation payload hashing & display)
+    const editA = await buildClaudeRoute({
       provider: "claude",
       cwd: dir,
-      request: { id: "req_edit", provider: "claude", kind: "tool", name: "MultiEdit", input: { file_path: "src/app.ts" } },
+      request: {
+        id: "req_edit_a",
+        provider: "claude",
+        kind: "tool",
+        name: "Edit",
+        input: { file_path: "src/app.ts", old_string: "const a = 1;", new_string: "const a = 2;", replace_all: false },
+      },
     });
-    assert.equal(multiEdit?.meta.action, "edit");
-    assert.equal(multiEdit?.meta.fullCommandOrMcpCall, `edit: ${path.join(dir, "src/app.ts")}`);
+    const editB = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: {
+        id: "req_edit_b",
+        provider: "claude",
+        kind: "tool",
+        name: "Edit",
+        input: { file_path: "src/app.ts", old_string: "const a = 1;", new_string: "const a = 999;", replace_all: false },
+      },
+    });
+    assert.ok(editA && editB);
+    assert.equal(editA.meta.action, "edit");
+    assert.notEqual(editA.meta.payloadHash, editB.meta.payloadHash);
+    assert.match(editA.meta.fullCommandOrMcpCall, /"new_string":"const a = 2;"/);
+    assert.match(editB.meta.fullCommandOrMcpCall, /"new_string":"const a = 999;"/);
 
-    const nbEdit = await buildClaudeRoute({
+    const multiEditA = await buildClaudeRoute({
       provider: "claude",
       cwd: dir,
-      request: { id: "req_nb", provider: "claude", kind: "tool", name: "NotebookEdit", input: { notebook_path: "nb.ipynb" } },
+      request: {
+        id: "req_medit_a",
+        provider: "claude",
+        kind: "tool",
+        name: "MultiEdit",
+        input: { file_path: "src/app.ts", edits: [{ old_string: "x", new_string: "y" }] },
+      },
     });
-    assert.equal(nbEdit?.meta.action, "edit");
-    assert.equal(nbEdit?.meta.fullCommandOrMcpCall, `edit: ${path.join(dir, "nb.ipynb")}`);
+    const multiEditB = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: {
+        id: "req_medit_b",
+        provider: "claude",
+        kind: "tool",
+        name: "MultiEdit",
+        input: { file_path: "src/app.ts", edits: [{ old_string: "x", new_string: "z" }] },
+      },
+    });
+    assert.ok(multiEditA && multiEditB);
+    assert.equal(multiEditA.meta.action, "edit");
+    assert.notEqual(multiEditA.meta.payloadHash, multiEditB.meta.payloadHash);
+    assert.match(multiEditA.meta.fullCommandOrMcpCall, /"edits":\[\{"new_string":"y","old_string":"x"\}\]/);
+
+    const nbEditA = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: {
+        id: "req_nb_a",
+        provider: "claude",
+        kind: "tool",
+        name: "NotebookEdit",
+        input: { notebook_path: "nb.ipynb", cell_id: "c1", edit_mode: "replace", new_source: "x = 1" },
+      },
+    });
+    const nbEditB = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: {
+        id: "req_nb_b",
+        provider: "claude",
+        kind: "tool",
+        name: "NotebookEdit",
+        input: { notebook_path: "nb.ipynb", cell_id: "c1", edit_mode: "replace", new_source: "x = 2" },
+      },
+    });
+    assert.ok(nbEditA && nbEditB);
+    assert.equal(nbEditA.meta.action, "edit");
+    assert.notEqual(nbEditA.meta.payloadHash, nbEditB.meta.payloadHash);
+    assert.match(nbEditA.meta.fullCommandOrMcpCall, /"new_source":"x = 1"/);
+
+    const writeA = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_write_a", provider: "claude", kind: "tool", name: "Write", input: { file_path: "src/out.ts", content: "export const v = 1;\n" } },
+    });
+    const writeB = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_write_b", provider: "claude", kind: "tool", name: "Write", input: { file_path: "src/out.ts", content: "export const v = 2;\n" } },
+    });
+    assert.ok(writeA && writeB);
+    assert.equal(writeA.meta.action, "write");
+    assert.notEqual(writeA.meta.payloadHash, writeB.meta.payloadHash);
+    assert.match(writeA.meta.fullCommandOrMcpCall, /"content":"export const v = 1;\\n"/);
+
+    const hugeWrite = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: { id: "req_write_huge", provider: "claude", kind: "tool", name: "Write", input: { file_path: "src/huge.ts", content: "x".repeat(17_000) } },
+    });
+    assert.equal(hugeWrite?.meta.payloadOversized, true);
+    assert.equal(hugeWrite?.meta.routeTarget, "human_only_hard_floor");
 
     const writeEnv = await buildClaudeRoute({
       provider: "claude",
       cwd: dir,
-      request: { id: "req_w_env", provider: "claude", kind: "tool", name: "Write", input: { file_path: ".env" } },
+      request: { id: "req_w_env", provider: "claude", kind: "tool", name: "Write", input: { file_path: ".env", content: "A=1" } },
     });
     assert.equal(writeEnv?.meta.action, "write");
     assert.equal(writeEnv?.meta.routeTarget, "human_only_hard_floor");
+
+    // dangerouslyDisableSandbox: true MUST isolate payloadHash and prefix command across ALL Claude variants (B1)
+    for (const claudeVariant of ["claude", "claude-mix", "claude-unsandboxed"]) {
+      const normalCmd = await buildClaudeRoute({
+        provider: claudeVariant,
+        cwd: dir,
+        request: { id: "req_sb_on", provider: "claude", kind: "tool", name: "Bash", input: { command: "make check" } },
+      });
+      const disabledSbCmd = await buildClaudeRoute({
+        provider: claudeVariant,
+        cwd: dir,
+        request: {
+          id: "req_sb_off",
+          provider: "claude",
+          kind: "tool",
+          name: "Bash",
+          input: { command: "make check", dangerouslyDisableSandbox: true },
+        },
+      });
+      assert.ok(normalCmd && disabledSbCmd, claudeVariant);
+      assert.notEqual(normalCmd.meta.payloadHash, disabledSbCmd.meta.payloadHash, claudeVariant);
+      assert.equal(normalCmd.meta.fullCommandOrMcpCall, "make check", claudeVariant);
+      assert.equal(disabledSbCmd.meta.fullCommandOrMcpCall, "[claude dangerouslyDisableSandbox] make check", claudeVariant);
+    }
+
+    // Unbounded request.description is clamped so l2Reason cannot bloat the L3 bundle (N2)
+    const verboseReason = await buildClaudeRoute({
+      provider: "claude",
+      cwd: dir,
+      request: {
+        id: "req_long_desc",
+        provider: "claude",
+        kind: "tool",
+        name: "Bash",
+        description: "R".repeat(25_000),
+        input: { command: "echo ok" },
+      },
+    });
+    assert.ok(verboseReason);
+    assert.equal(verboseReason.meta.payloadOversized, false);
+    assert.equal(verboseReason.meta.routeTarget, "pending_l3");
+    assert.equal(verboseReason.meta.l2Reason?.length, 1_001);
+    assert.ok(verboseReason.meta.l2Reason?.endsWith("…"));
 
     const fetchRoute = await buildClaudeRoute({
       provider: "claude",
@@ -2344,13 +2515,14 @@ test("index.server agent.permission.before routes Claude tool prompts, skips Exi
   const dispose = contributePermissionRouter(serverStub as never);
   t.after(() => dispose());
 
+  let spawnedSeq = 0;
   const paseoStub = {
     workspaces: {
       ref() {
         return {
           agents: {
             async create() {
-              return { id: "ag_l3_claude_approver" };
+              return { id: `ag_l3_claude_approver_${++spawnedSeq}` };
             },
           },
         };
@@ -2358,7 +2530,7 @@ test("index.server agent.permission.before routes Claude tool prompts, skips Exi
     },
     agents: {
       async create() {
-        return { id: "ag_l3_claude_approver" };
+        return { id: `ag_l3_claude_approver_${++spawnedSeq}` };
       },
       ref(agentId: string) {
         return {
@@ -2412,16 +2584,53 @@ test("index.server agent.permission.before routes Claude tool prompts, skips Exi
     ctx,
   );
   assert.equal(sentPrompts.length, 1);
-  assert.equal(sentPrompts[0].agentId, "ag_l3_claude_approver");
+  assert.equal(sentPrompts[0].agentId, "ag_l3_claude_approver_1");
 
-  // Recursion guard: if the Claude L3 approver itself emits a permission prompt, it is ignored!
+  // Recursion guard (active approver): if the active Claude L3 approver emits a permission prompt, it is ignored!
   await permBefore(
     {
-      agent: { id: "ag_l3_claude_approver", workspaceId: "wks_hook", parentAgentId: null, provider: "claude", cwd: "/repo", background: true, metadata: {} },
+      agent: { id: "ag_l3_claude_approver_1", workspaceId: "wks_hook", parentAgentId: null, provider: "claude", cwd: "/repo", background: true, metadata: {} },
       request: { id: "req_approver_self", provider: "claude", kind: "tool", name: "Bash", input: { command: "git status" } },
     },
     ctx,
   );
   assert.equal(sentPrompts.length, 1);
   assert.equal(permissionReplies.length, 0);
+
+  // Settle req_tool and close ag_l3_claude_approver_1 so it is retired from engine.isL3ApproverAgent (N3).
+  const permAfter = hooks.get("agent.permission.after");
+  const closeAfter = hooks.get("agent.close.after");
+  assert.ok(permAfter && closeAfter);
+  await permAfter({ agent: { id: "ag_claude_1" }, requestId: "req_tool", resolution: { behavior: "deny" } }, ctx);
+  await closeAfter({ agent: { id: "ag_l3_claude_approver_1" } }, ctx);
+
+  // Metadata recursion guard (retired approver): no longer active in engine.isL3ApproverAgent,
+  // yet agent.metadata[L3_APPROVER_ROLE_META_KEY] === L3_APPROVER_ROLE_VALUE still blocks routing!
+  await permBefore(
+    {
+      agent: {
+        id: "ag_l3_claude_approver_1",
+        workspaceId: "wks_hook",
+        parentAgentId: null,
+        provider: "claude",
+        cwd: "/repo",
+        background: true,
+        metadata: { [L3_APPROVER_ROLE_META_KEY]: L3_APPROVER_ROLE_VALUE },
+      },
+      request: { id: "req_retired_approver", provider: "claude", kind: "tool", name: "Bash", input: { command: "git status" } },
+    },
+    ctx,
+  );
+  assert.equal(sentPrompts.length, 1);
+
+  // Confirm ag_l3_claude_approver_1 really was retired: a normal worker request now spawns ag_l3_claude_approver_2.
+  await permBefore(
+    {
+      agent: { id: "ag_claude_1", workspaceId: "wks_hook", parentAgentId: null, provider: "claude-mix", cwd: "/repo", background: false, metadata: {} },
+      request: { id: "req_tool_2", provider: "claude", kind: "tool", name: "Bash", input: { command: "git diff" } },
+    },
+    ctx,
+  );
+  assert.equal(sentPrompts.length, 2);
+  assert.equal(sentPrompts[1].agentId, "ag_l3_claude_approver_2");
 });

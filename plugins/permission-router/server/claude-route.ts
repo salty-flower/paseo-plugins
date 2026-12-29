@@ -11,13 +11,14 @@ import os from "node:os";
 import path from "node:path";
 import { type AgyPermissionAction, type OnceActionIds, pickOnceActions } from "./agy-route";
 import { RUNTIME_POLICY } from "./compiled-policy";
-import { canonicalizeAction } from "./l1/canonicalizer.js";
+import { canonicalizeAction, canonicalJson } from "./l1/canonicalizer.js";
 import { inspectExecutionTargets } from "./l1/dirty-check.js";
 import { evaluateHardFloor, isCredentialPath } from "./l1/hard-floor.js";
 import type { ParsedRouteMeta } from "./route-meta";
 
 const MAX_WIRE_PAYLOAD_BYTES = 16_384;
 const MAX_WIRE_SUBCOMMANDS = 64;
+const MAX_L2_REASON_CHARS = 1_000;
 const DIRTY_CHECK_BUDGET_MS = 1_200;
 
 /** `claude` and configured Claude variants (`claude-mix`, `claude-unsandboxed`, etc.), with or without a `/model` suffix. */
@@ -34,6 +35,9 @@ const READ_LIKE_TOOLS: Record<string, "read" | "glob" | "grep" | "ls"> = {
 };
 
 const EDIT_TOOLS = new Set(["Edit", "MultiEdit", "NotebookEdit"]);
+
+/** Path and UI-presentation keys excluded when extracting a file mutation payload. */
+const MUTATION_OMIT_KEYS = new Set(["file_path", "notebook_path", "path", "toolSummary", "toolAction"]);
 
 const MCP_NAME_PATTERN = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/;
 
@@ -107,6 +111,38 @@ function resolveAgainstCwd(cwd: string, target: string): string {
 
 function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
+}
+
+function clampText(text: string, maxChars: number): string {
+  return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
+}
+
+function stripUndefined(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => (item === undefined ? null : stripUndefined(item)));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .filter(([, v]) => v !== undefined)
+        .map(([k, v]) => [k, stripUndefined(v)]),
+    );
+  }
+  return value;
+}
+
+function extractMutationPayload(input: Record<string, unknown>, detail: Record<string, unknown>): Record<string, unknown> {
+  const fromInput = stripUndefined(Object.fromEntries(Object.entries(input).filter(([k, v]) => !MUTATION_OMIT_KEYS.has(k) && v !== undefined))) as Record<string, unknown>;
+  if (Object.keys(fromInput).length > 0) return fromInput;
+  const fromDetail: Record<string, unknown> = {};
+  for (const key of ["content", "oldString", "newString", "unifiedDiff"] as const) {
+    if (detail[key] !== undefined) fromDetail[key] = stripUndefined(detail[key]);
+  }
+  return fromDetail;
+}
+
+function formatFileMutationDetail(resources: string[], mutation: Record<string, unknown>): string | undefined {
+  if (Object.keys(mutation).length === 0) return undefined;
+  const serialized = canonicalJson(mutation);
+  return resources.length > 0 ? `${resources.join(", ")} ${serialized}` : serialized;
 }
 
 interface DescribedCall {
@@ -212,26 +248,34 @@ function describeCall(request: ClaudePermissionRequest, cwd: string): DescribedC
   if (EDIT_TOOLS.has(name)) {
     const target = str(input.file_path) ?? str(input.notebook_path) ?? str(input.path) ?? str(detail.filePath);
     const resources = target ? [resolveAgainstCwd(cwd, target)] : [];
+    const mutation = extractMutationPayload(input, detail);
+    const metadata = Object.keys(mutation).length > 0 ? mutation : resources.length === 0 && Object.keys(input).length > 0 ? (stripUndefined(input) as Record<string, unknown>) : {};
+    const displayDetail = formatFileMutationDetail(resources, metadata);
     return {
       action: "edit",
       resources,
-      metadata: resources.length === 0 && Object.keys(input).length > 0 ? input : {},
+      metadata,
       fullCommand: null,
       mcpInput: null,
       credentialCandidates: [...resources],
+      ...(displayDetail ? { displayDetail } : {}),
     };
   }
 
   if (name === "Write") {
     const target = str(input.file_path) ?? str(input.path) ?? str(detail.filePath);
     const resources = target ? [resolveAgainstCwd(cwd, target)] : [];
+    const mutation = extractMutationPayload(input, detail);
+    const metadata = Object.keys(mutation).length > 0 ? mutation : resources.length === 0 && Object.keys(input).length > 0 ? (stripUndefined(input) as Record<string, unknown>) : {};
+    const displayDetail = formatFileMutationDetail(resources, metadata);
     return {
       action: "write",
       resources,
-      metadata: resources.length === 0 && Object.keys(input).length > 0 ? input : {},
+      metadata,
       fullCommand: null,
       mcpInput: null,
       credentialCandidates: [...resources],
+      ...(displayDetail ? { displayDetail } : {}),
     };
   }
 
@@ -328,7 +372,9 @@ export async function buildClaudeRoute(input: { request: ClaudePermissionRequest
 
   const sandboxMode = input.provider.includes("unsandboxed") ? "unsandboxed" : "sandboxed";
   const rawInput = record(request.input);
-  const bypassSandbox = sandboxMode === "unsandboxed" && rawInput?.dangerouslyDisableSandbox === true;
+  // Disabling Claude Code's built-in sandbox widens execution authority under every Claude provider
+  // (`claude`, `claude-mix`, and `*-unsandboxed` alike), so always isolate its hash and L3 command text.
+  const bypassSandbox = rawInput?.dangerouslyDisableSandbox === true;
   const baseCall =
     envelope.actionType === "shell"
       ? (envelope.fullCommand ?? "")
@@ -337,6 +383,9 @@ export async function buildClaudeRoute(input: { request: ClaudePermissionRequest
         : `${envelope.action}: ${call.displayDetail ?? envelope.resources.join(", ")}`;
   const rawFullCall = bypassSandbox ? `[claude dangerouslyDisableSandbox] ${baseCall}` : baseCall;
   const payloadHash = bypassSandbox ? sha256(`${envelope.payloadHash}\0dangerouslyDisableSandbox`) : envelope.payloadHash;
+
+  const rawReason = trimmed(request.description);
+  const l2Reason = rawReason ? clampText(rawReason, MAX_L2_REASON_CHARS) : undefined;
 
   const subcommands = envelope.parsedSubcommands.map((s) => ({
     head: s.head,
@@ -350,12 +399,12 @@ export async function buildClaudeRoute(input: { request: ClaudePermissionRequest
       fullCommandOrMcpCall: rawFullCall,
       parsedSubcommands: subcommands,
       envAssignments: envelope.envAssignments,
+      ...(l2Reason ? { l2Reason } : {}),
     }),
     "utf8",
   );
   const payloadOversized = wireBytes > MAX_WIRE_PAYLOAD_BYTES || subcommands.length > MAX_WIRE_SUBCOMMANDS;
 
-  const l2Reason = trimmed(request.description) ?? undefined;
   let routeTarget: ParsedRouteMeta["routeTarget"] = "pending_l3";
   let humanSummary = l2Reason ?? `Claude Code asked to approve ${trimmed(request.title) ?? (name || "a tool call")}.`;
   if (hardFloor.matched) {

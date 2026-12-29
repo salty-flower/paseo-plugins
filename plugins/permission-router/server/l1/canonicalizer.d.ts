@@ -1,5 +1,7 @@
 import type { ActionEnvelope } from "./l1";
 
+export function canonicalJson(value: unknown): string;
+
 export function canonicalizeAction(input: {
   action: string;
   resources?: string[];
